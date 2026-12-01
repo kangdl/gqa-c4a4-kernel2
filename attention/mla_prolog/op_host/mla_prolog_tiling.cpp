@@ -29,7 +29,8 @@ namespace optiling {
 
 const std::unordered_map<ge::DataType, uint32_t> DTYPE_TO_SIZE{
     {ge::DT_BF16, 2},        {ge::DT_FLOAT16, 2},  {ge::DT_INT8, 1},  {ge::DT_FLOAT8_E4M3FN, 1},
-    {ge::DT_FLOAT8_E8M0, 1}, {ge::DT_HIFLOAT8, 1}, {ge::DT_INT32, 4}, {ge::DT_FLOAT, 4}};
+    {ge::DT_FLOAT8_E8M0, 1}, {ge::DT_HIFLOAT8, 1}, {ge::DT_INT32, 4}, {ge::DT_FLOAT, 4},
+    {ge::DT_UINT8, 1}}; // C4: kv_cache UINT8 字节载体
 
 const std::unordered_map<ge::DataType, matmul_tiling::DataType> GE_TO_MM_DTYPE{
     {ge::DT_FLOAT16, matmul_tiling::DataType::DT_FLOAT16},
@@ -352,6 +353,14 @@ ge::graphStatus MlaPrologTiling::SetScenarioInfo()
     scenarioInfo_.weightQuantMode_ = wqKvq.first;
     scenarioInfo_.kvQuantMode_ = wqKvq.second;
 
+    // C4(MXFP4): kv=4 复用 per-tile 家族 QUANT_MODE 值，反查得到 wq=PARTIAL 与实际 attr 不符，
+    // 按实际 attr 校正 weightQuantMode_（NO_QUANT）；kvQuantMode_ 保持 PER_TILE，
+    // 以复用既有 per-tile 校验与 UB 预算路径（tileSize=32），FP4 差异由 kvCache dtype=UINT8 门控。
+    if (context_->kvQuantMode != nullptr &&
+        *(context_->kvQuantMode) == static_cast<int64_t>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
+        scenarioInfo_.weightQuantMode_ = static_cast<WEIGHT_QUANT_MODE>(*(context_->weightQuantMode));
+    }
+
     // cacheMode 字符串 → 枚举，hash 查表（CheckCacheMode 已保证 cacheMode 合法，必命中）
     scenarioInfo_.cacheMode_ = CACHE_MODE_HASH_TABLE.at(std::string(context_->cacheMode));
 
@@ -628,6 +637,7 @@ ge::graphStatus MlaPrologTiling::BuildUbBudgetParams(mla_ub::Params& params) con
                 OP_LOGE(context_->opName, "The per-tile cache scale layout has an invalid tile size."),
                 return ge::GRAPH_FAILED);
     params.int8Pertile = params.pertile && context_->kvCache.desc->GetDataType() == ge::DT_INT8;
+    params.mxfp4Pertile = params.pertile && context_->kvCache.desc->GetDataType() == ge::DT_UINT8;
     params.actualSeq = scenarioInfo_.actualSeqMode_ == ACTUAL_SEQ_MODE::EN_Q_LEN;
     params.qnQuant = scenarioInfo_.kvQuantMode_ == KV_QUANT_MODE::PER_TENSOR;
     return ge::GRAPH_SUCCESS;

@@ -151,6 +151,7 @@ public:
 private:
     bool CheckAttrsNotNull() const;
     bool CheckAttrsRange() const;
+    bool CheckAttrsRangeMxfp4() const; // C4(kv=4) 属性范围校验
     bool CheckCacheModeParamShape() const;
     ge::graphStatus CheckHcqSize() const;
     ge::graphStatus CheckDSize() const;
@@ -207,6 +208,7 @@ private:
     void FillHIF8FullKVQuantParamInfo();
     void FillFP8FullKVPertileQuantParamInfo();
     void FillHIF8FullKVPertileQuantParamInfo();
+    void FillMxfp4KVPertileQuantParamInfo(); // C4(kv=4): BF16 权重 + UINT8 kv_cache 字节载体
 
     void GenActualParamInfo();
     // =================================全量参数校验=================================

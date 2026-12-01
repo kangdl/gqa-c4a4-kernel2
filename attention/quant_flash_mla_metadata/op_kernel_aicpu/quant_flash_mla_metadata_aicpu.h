@@ -31,8 +31,9 @@ using namespace load_balance;
 
 namespace aicpu {
 
-// MLA固定切分: SOuter=64, SInner=256
+// MLA固定切分: SOuter=64, SInner=256; A16C4(mode=2) SInner=128
 static const int64_t NUM_256 = 256L;
+static const int64_t NUM_128 = 128L;
 static const int64_t NUM_32 = 32L;
 static const int64_t NUM_64 = 64L;
 

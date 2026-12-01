@@ -30,6 +30,15 @@ constexpr int64_t QFMLA_KV_N = 1;
 constexpr int64_t QFMLA_MASK_MODE_NO_MASK = 0;
 constexpr int64_t QFMLA_MASK_MODE_CAUSAL = 3;
 
+// A16C4 (quant_mode=2) COMBINE_C4 行布局常量（字节口径, k_cache 为 UINT8 字节载体）
+// 行布局: [ckv FP4 打包 256B | krope BF16 128B | E8M0 scale 16B] = 400B/token
+constexpr int64_t QFMLA_COMBINE_C4_DTILE = 400;        // 行字节宽度
+constexpr int64_t QFMLA_COMBINE_C4_KROPE_OFFSET = 256; // krope 段行内字节偏移
+constexpr int64_t QFMLA_COMBINE_C4_SCALE_OFFSET = 384; // E8M0 scale 段行内字节偏移
+constexpr int64_t QFMLA_MXFP4_BLOCK_SIZE = 32;         // 沿 head_dim 量化分组大小
+constexpr int64_t QFMLA_CKV_DIM = 512;                 // ckv latent 维度
+constexpr int64_t QFMLA_KROPE_DIM = 64;                // krope 维度
+
 // 输入layout（q）
 enum class QfmlaLayout : int64_t {
     BSND = 0,
@@ -50,11 +59,13 @@ enum class QfmlaKvLayout : int64_t {
     PA_BBND = 0,
     PA_BNBD = 1,
     PA_NZ = 2,
+    PA_COMBINE_C4 = 3, // A16C4: UINT8 字节载体, (Bn, Bs, 1, 400), 行内 [ckv_fp4|krope_bf16|e8m0]
 };
 
 // MLA量化模式
 enum class QfmlaQuantMode : int64_t {
     MLA_FP8_E4M3_FULLQUANT = 1,
+    MLA_A16C4_MXFP4_PERBLOCK32 = 2, // Q BF16 + KV COMBINE_C4(MXFP4 per-block32 沿 head_dim), softmax FP32, P BF16
 };
 
 struct QfmlaTensorInfo {
@@ -118,6 +129,7 @@ struct QfmlaTilingInfo : public TilingInfo {
     int64_t blockSize = 0;
     int64_t maxBlockNumPerBatch = 0;
     int64_t totalBlockNum = 0;
+    int64_t kvDtile = 0; // PA_COMBINE_C4 行字节宽度(400), 其余布局为0
 
     // Device core counts used to validate the metadata row capacity.
     uint32_t aicNum = 0;

@@ -27,6 +27,7 @@ class QuantMode(IntEnum):
     """quant_mode 枚举：对外字符串/int 经由本枚举映射为传给算子侧的 int。"""
 
     MLA_FP8_E4M3_FULLQUANT = 1
+    MLA_A16C4_MXFP4_PERBLOCK32 = 2  # Q BF16 + KV COMBINE_C4(MXFP4 per-block32), descale 传 None
 
 
 class MaskMode(IntEnum):
@@ -117,8 +118,9 @@ def _check_metadata_parameters(
     layout_q,
 ) -> None:
     torch._check(
-        quant_mode == int(QuantMode.MLA_FP8_E4M3_FULLQUANT),
-        lambda: f"quant_mode only supports 1 (MLA_FP8_E4M3_FULLQUANT), but got {quant_mode}",
+        quant_mode in (int(QuantMode.MLA_FP8_E4M3_FULLQUANT), int(QuantMode.MLA_A16C4_MXFP4_PERBLOCK32)),
+        lambda: f"quant_mode only supports 1 (MLA_FP8_E4M3_FULLQUANT) or 2 (MLA_A16C4_MXFP4_PERBLOCK32), "
+        f"but got {quant_mode}",
     )
     torch._check(
         layout_q == "TND", lambda: f"layout_q only supports 'TND', but got {layout_q!r}"
@@ -189,7 +191,7 @@ class QuantFlashMlaOpBuilder(OpBuilder):
             "int? max_seqlen_q=-1, int? max_seqlen_kv=-1, "
             "int? head_dim_qk=576, int? head_dim_v=512, int? mask_mode=0, "
             'str? layout_q="TND") -> Tensor',
-            "quant_flash_mla(Tensor q, Tensor k_cache, Tensor q_descale, Tensor k_descale, "
+            "quant_flash_mla(Tensor q, Tensor k_cache, Tensor? q_descale, Tensor? k_descale, "
             "Tensor block_table, Tensor cache_seqlens, int quant_mode, *, "
             "Tensor? cu_seqlens_q=None, Tensor? seqused_q=None, "
             "Tensor? attn_mask=None, Tensor? metadata=None, "
@@ -228,8 +230,8 @@ class QuantFlashMlaOpBuilder(OpBuilder):
         def quant_flash_mla_meta(
             q: torch.Tensor,
             k_cache: torch.Tensor,
-            q_descale: torch.Tensor,
-            k_descale: torch.Tensor,
+            q_descale: Optional[torch.Tensor],
+            k_descale: Optional[torch.Tensor],
             block_table: torch.Tensor,
             cache_seqlens: torch.Tensor,
             quant_mode: Union[QuantMode, int],
@@ -374,8 +376,8 @@ def quant_flash_mla_metadata_fallback(
 def quant_flash_mla(
     q: torch.Tensor,
     k_cache: torch.Tensor,
-    q_descale: torch.Tensor,
-    k_descale: torch.Tensor,
+    q_descale: Optional[torch.Tensor],
+    k_descale: Optional[torch.Tensor],
     block_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
     quant_mode: Union[QuantMode, int],

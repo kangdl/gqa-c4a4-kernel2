@@ -26,6 +26,13 @@ if("${CONDITION_UNIT}" STREQUAL "ascend950")
         COMPUTE_UNIT Ascend950PR_9599
         OPTIONS -DENABLE_CV_COMM_VIA_SSBUF=true
     )
+    # MLA C4A16 开发期：仅编译所需 tiling key（FP8 TND 12键 + A16C4 4键），
+    # 经 custom_opc_options.ini 生效；不影响其他算子。交付全量构建时移除本段。
+    add_ops_compile_options(
+        OP_NAME QuantFlashMla
+        COMPUTE_UNIT Ascend950PR_9599
+        OPTIONS --tiling_key=262144,67371008,17039360,84148224,33816576,100925440,8650752,75759616,25427968,92536832,42205184,109314048,50856192,117965056,59244800,126353664
+    )
 elseif("${CONDITION_UNIT}" STREQUAL "ascend960dt")
     set(quant_flash_mla_depends attention/common CACHE INTERNAL "Dependencies for quant_flash_mla")
 endif()

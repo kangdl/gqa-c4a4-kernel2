@@ -33,6 +33,8 @@ template <typename MLAPT>
 class MlaPrologVecS1CubS2 {
 public:
     static constexpr bool isPertile = MLAPT::isPertile;
+    // C4(MXFP4): kv_cache_quant_mode=4，kv_cache 为 UINT8 字节载体，ckv per-block32 FP4 量化
+    static constexpr bool isMxfp4 = isPertile && std::is_same<typename MLAPT::kvCacheType, uint8_t>::value;
 
     using mmInputType = typename MLAPT::mmInputType;
     using mmQcQrInputType = typename MLAPT::mmQcQrInputType;
@@ -153,6 +155,10 @@ private:
                                                  LocalTensor<uint8_t>& ckvNormTmpUb,
                                                  LocalTensor<float>& dequantScaleXLocal, RmsNormParam ckvNormParams,
                                                  CkvkrParams rmsNormAndScatterCkvParams);
+    __aicore__ inline void RmsNormAndQuantizeCkvMxfp4(LocalTensor<kvCacheType>& ckvOutLocal,
+                                                      LocalTensor<uint8_t>& ckvNormTmpUb,
+                                                      LocalTensor<float>& dequantScaleXLocal, RmsNormParam ckvNormParams,
+                                                      CkvkrParams rmsNormAndScatterCkvParams);
     __aicore__ inline void ScatterCkv(LocalTensor<kvCacheType>& outputLocal, CkvkrParams rmsNormAndScatterCkvParams);
     __aicore__ inline void RmsNormRopeScatterCkvKr(int64_t tokenIndex, int64_t rmsNormCkvOffset, int64_t ropeKrOffset,
                                                    int64_t curVecToken);
@@ -1575,6 +1581,11 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndScatterCkv(LocalTen
         ckvOutSize = vectorRow_ * (baseParams_->headSizeCkv * sizeof(kvCacheType) + ckvTileNum * sizeof(float));
         ckvOutSize = Align(ckvOutSize, static_cast<uint32_t>(BYTE_BLOCK));
     }
+    if constexpr (isMxfp4) { // C4: ckv FP4 码字(Hckv/2 字节) + E8M0 scale(Hckv/tileSize 字节)，预留 64B 对齐余量
+        uint32_t ckvTileNum = baseParams_->headSizeCkv / baseParams_->tileSize;
+        ckvOutSize = vectorRow_ * (baseParams_->headSizeCkv / 2U + 64U + ckvTileNum);
+        ckvOutSize = Align(ckvOutSize, static_cast<uint32_t>(BYTE_BLOCK));
+    }
     LocalTensor<uint8_t> ckvNormTmpUb = shareTmpUb[ckvOutSize].template ReinterpretCast<uint8_t>();
 
     RmsNormParam ckvNormParams = {
@@ -1585,6 +1596,19 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndScatterCkv(LocalTen
         baseParams_->kcScale,              // scale
         baseParams_->isKcScaleEnable,      // isScaleEnable
     };
+    if constexpr (isMxfp4) {
+        // C4: RmsNorm 输出 BF16 后做 per-block32 MXFP4 量化，再 scatter（既有分支零改动）
+        RmsNormAndQuantizeCkvMxfp4(ckvOutLocal, ckvNormTmpUb, dequantScaleXLocal, ckvNormParams,
+                                   rmsNormAndScatterCkvParams);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        ScatterCkv(ckvOutLocal, rmsNormAndScatterCkvParams);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        return;
+    }
     if constexpr (IsFullQuantMode<rmsNormCkvOutputType, dequantScaleType, false>()) {
         RmsNormAndQuantizeCkv(ckvOutLocal, ckvNormTmpUb, dequantScaleXLocal, ckvNormParams, rmsNormAndScatterCkvParams);
     } else {
@@ -1653,9 +1677,65 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndQuantizeCkv(LocalTe
 }
 
 template <typename MLAPT>
+__aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndQuantizeCkvMxfp4(
+    LocalTensor<kvCacheType>& ckvOutLocal, LocalTensor<uint8_t>& ckvNormTmpUb, LocalTensor<float>& dequantScaleXLocal,
+    RmsNormParam ckvNormParams, CkvkrParams rmsNormAndScatterCkvParams)
+{
+    // C4(MXFP4): RmsNormCkv 输出 BF16（row = vectorRow_ = 1, col = headSizeCkv），
+    // 再沿 head_dim 每 32 通道动态量化为 E2M1 码字 + E8M0 scale（逐位同 indexer_quant_cache 语义）
+    LocalTensor<bfloat16_t> ckvBf16Local = ckvNormTmpUb.ReinterpretCast<bfloat16_t>();
+    LocalTensor<uint8_t> normSharedBuf =
+        ckvBf16Local[vectorRow_ * baseParams_->headSizeCkv].template ReinterpretCast<uint8_t>();
+    RmsNormNormal<mmCkvKrOutputType, rmsNormGammaType, rmsNormComputType, bfloat16_t, dequantScaleType>(
+        ckvBf16Local, mmCkvKrResGm_[rmsNormAndScatterCkvParams.offset], rmsnormGammaCkvLocal_,
+        dequantScaleWDkvKrLocal_, dequantScaleXLocal, normSharedBuf, ckvNormParams);
+
+    DataSyncBarrier<MemDsbT::UB>();
+
+    // UB 行内布局：[ckv_fp4 Hckv/2 字节 | (64B 对齐余量) | e8m0 scale Hckv/tileSize 字节]；
+    // RmsNorm 临时区复用为量化 scratch；scale 写入地址按 64B 对齐（DIST_PACK_B16 要求）
+    uint32_t ckvBytes = baseParams_->headSizeCkv / 2U;
+    uint32_t scaleOff = Mxfp4PrologScaleOffset(reinterpret_cast<uint64_t>(ckvOutLocal.GetPhyAddr()), ckvBytes);
+    LocalTensor<uint8_t> scaleLocal = ckvOutLocal[scaleOff].template ReinterpretCast<uint8_t>();
+    QuantPerBlockMxfp4Vf(ckvOutLocal, scaleLocal, ckvBf16Local, normSharedBuf, static_cast<uint32_t>(vectorRow_),
+                         baseParams_->headSizeCkv);
+    PipeBarrier<PIPE_V>();
+}
+
+template <typename MLAPT>
 __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::ScatterCkv(LocalTensor<kvCacheType>& outputLocal,
                                                               CkvkrParams rmsNormAndScatterCkvParams)
 {
+    if constexpr (isMxfp4) {
+        // C4 COMBINE 行布局（PA_BSND）：[ckv_fp4 256B | krope_bf16 128B | e8m0 scale 16B]，行宽 dtileSize=400 字节
+        int64_t paTokenIdx;
+        if constexpr (MLAPT::cacheMode == CACHE_MODE::ND) {
+            paTokenIdx = rmsNormAndScatterCkvParams.tokenIndex;
+        } else {
+            paTokenIdx = cacheIndexGm_(rmsNormAndScatterCkvParams.tokenIndex);
+        }
+        int64_t ckvBytes = baseParams_->headSizeCkv / 2U;
+        ScatterCache<uint8_t, false>(
+            kvCacheGm_, outputLocal,
+            ScatterCacheParams{baseParams_->blockSize, paTokenIdx, vectorRow_, ckvBytes, baseParams_->dtileSize,
+                               static_cast<int64_t>(baseParams_->kvCacheStride0)});
+        if (baseParams_->quantScaleRepoMode == 1U) {
+            int64_t tileNum = baseParams_->headSizeCkv / baseParams_->tileSize;
+            uint32_t scaleOff =
+                Mxfp4PrologScaleOffset(reinterpret_cast<uint64_t>(outputLocal.GetPhyAddr()),
+                                       static_cast<uint32_t>(ckvBytes));
+            LocalTensor<uint8_t> scaleTensor = outputLocal[scaleOff];
+            int64_t scaleOffset = ckvBytes;
+            if (baseParams_->ckvkrRepoMode == 1U) {
+                scaleOffset += baseParams_->headSizeKr * sizeof(krCacheType);
+            }
+            ScatterCacheUnAligned<uint8_t, false>(
+                kvCacheGm_[scaleOffset], scaleTensor,
+                ScatterCacheParams{baseParams_->blockSize, paTokenIdx, vectorRow_, tileNum, baseParams_->dtileSize,
+                                   static_cast<int64_t>(baseParams_->kvCacheStride0)});
+        }
+        return;
+    }
     if constexpr ((MLAPT::cacheMode == CACHE_MODE::PA_NZ) || (MLAPT::cacheMode == CACHE_MODE::PA_BSND) ||
                   (MLAPT::cacheMode == CACHE_MODE::ND)) {
         int64_t paTokenIdx;
@@ -1765,6 +1845,23 @@ template <typename MLAPT>
 __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::ScatterKr(LocalTensor<krCacheType>& outputKrLocal,
                                                              CkvkrParams ropeAndScatterKrParams)
 {
+    if constexpr (isMxfp4) {
+        // C4 COMBINE：krope 保持 BF16，写入 kv_cache 行内偏移 ckvBytes(256)，长度 Dr*2=128 字节
+        int64_t paTokenIdx;
+        if constexpr (MLAPT::cacheMode == CACHE_MODE::ND) {
+            paTokenIdx = ropeAndScatterKrParams.tokenIndex;
+        } else {
+            paTokenIdx = cacheIndexGm_(ropeAndScatterKrParams.tokenIndex);
+        }
+        int64_t dstOffset = baseParams_->headSizeCkv / 2U;
+        LocalTensor<uint8_t> krBytesLocal = outputKrLocal.template ReinterpretCast<uint8_t>();
+        ScatterCache<uint8_t, false>(
+            kvCacheGm_[dstOffset], krBytesLocal,
+            ScatterCacheParams{baseParams_->blockSize, paTokenIdx, vectorRow_,
+                               static_cast<int64_t>(baseParams_->dimHeadRope * sizeof(krCacheType)),
+                               baseParams_->dtileSize, static_cast<int64_t>(baseParams_->kvCacheStride0)});
+        return;
+    }
     int64_t paTokenIdx;
     if constexpr ((MLAPT::cacheMode == CACHE_MODE::PA_NZ) || (MLAPT::cacheMode == CACHE_MODE::PA_BSND) ||
                   (MLAPT::cacheMode == CACHE_MODE::ND)) {

@@ -22,6 +22,12 @@ if (BUILD_OPEN_PROJECT)
                 -Werror
                 -mllvm -cce-aicore-hoist-movemask=false
     )
+    # MLA C4A16 开发期：仅编译所需 tiling key（C4 4键 + BF16/int8-per-tile 回归冒烟），
+    # 经 custom_opc_options.ini 生效；不影响其他算子。交付全量构建时移除本段。
+    add_ops_compile_options(
+        OP_NAME MlaPrologV3
+        OPTIONS --tiling_key=3670369,3932513,3674465,3936609,3932177
+    )
 endif()
 
 if (NOT BUILD_OPS_RTY_KERNEL)

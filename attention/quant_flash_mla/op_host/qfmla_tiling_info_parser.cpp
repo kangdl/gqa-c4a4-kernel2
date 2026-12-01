@@ -40,6 +40,7 @@ static const std::map<std::string, QfmlaKvLayout> QFMLA_LAYOUT_KV_MAP = {
     {"PA_BBND", QfmlaKvLayout::PA_BBND},
     {"PA_BNBD", QfmlaKvLayout::PA_BNBD},
     {"PA_NZ", QfmlaKvLayout::PA_NZ},
+    {"PA_COMBINE_C4", QfmlaKvLayout::PA_COMBINE_C4},
 };
 
 ge::graphStatus QfmlaInfoParser::GetOpName()
@@ -82,7 +83,6 @@ ge::graphStatus QfmlaInfoParser::CheckRequiredParaExistence() const
         return true;
     };
     if (!checkTensor(opParamInfo_.query, QUERY_NAME) || !checkTensor(opParamInfo_.kCache, K_CACHE_NAME) ||
-        !checkTensor(opParamInfo_.qDescale, Q_DESCALE_NAME) || !checkTensor(opParamInfo_.kDescale, K_DESCALE_NAME) ||
         !checkTensor(opParamInfo_.blockTable, BLOCK_TABLE_NAME) ||
         !checkTensor(opParamInfo_.cacheSeqlens, CACHE_SEQLENS_NAME) ||
         !checkTensor(opParamInfo_.attnOut, ATTN_OUT_NAME)) {
@@ -90,6 +90,13 @@ ge::graphStatus QfmlaInfoParser::CheckRequiredParaExistence() const
     }
     OP_CHECK_IF(opParamInfo_.quantMode == nullptr, OP_LOGE_WITH_INVALID_INPUT(opName_, "quant_mode"),
                 return ge::GRAPH_FAILED);
+    // A16C4(mode=2): q_descale/k_descale 不允许传入(scale 内联于 COMBINE 行), 存在性由 QuantChecker 校验;
+    // mode=1: descale 必选, 保持原约束。
+    if (*opParamInfo_.quantMode != static_cast<int64_t>(QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32)) {
+        if (!checkTensor(opParamInfo_.qDescale, Q_DESCALE_NAME) || !checkTensor(opParamInfo_.kDescale, K_DESCALE_NAME)) {
+            return ge::GRAPH_FAILED;
+        }
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -215,10 +222,12 @@ ge::graphStatus QfmlaInfoParser::GetQuantMode()
     OP_CHECK_IF(opParamInfo_.quantMode == nullptr, OP_LOGE_WITH_INVALID_INPUT(opName_, "quant_mode"),
                 return ge::GRAPH_FAILED);
     int64_t quantModeVal = *opParamInfo_.quantMode;
-    if (quantModeVal != static_cast<int64_t>(QfmlaQuantMode::MLA_FP8_E4M3_FULLQUANT)) {
+    if (quantModeVal != static_cast<int64_t>(QfmlaQuantMode::MLA_FP8_E4M3_FULLQUANT) &&
+        quantModeVal != static_cast<int64_t>(QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32)) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             opName_, "quant_mode", std::to_string(quantModeVal).c_str(),
-            "quant_mode must be 1 (MLA_FP8_E4M3_FULLQUANT: Q/K/V FP8_E4M3, Q per-token-head, K per-tensor)");
+            "quant_mode must be 1 (MLA_FP8_E4M3_FULLQUANT: Q/K/V FP8_E4M3, Q per-token-head, K per-tensor) "
+            "or 2 (MLA_A16C4_MXFP4_PERBLOCK32: Q BF16, KV MXFP4 per-block32 along head_dim)");
         return ge::GRAPH_FAILED;
     }
     quantMode_ = static_cast<QfmlaQuantMode>(quantModeVal);
@@ -292,6 +301,18 @@ ge::graphStatus QfmlaInfoParser::GetKvCacheShapeInfo()
         blockNum_ = kvShape.GetDim(0);
         n2Size_ = kvShape.GetDim(1);
         blockSize_ = kvShape.GetDim(2);
+    } else if (layoutKv_ == QfmlaKvLayout::PA_COMBINE_C4) {
+        // PA_COMBINE_C4: (blockNum, blockSize, KV_N, Dtile=400字节), UINT8 字节载体
+        if (kvDimNum != 4) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
+                opName_, K_CACHE_NAME, (std::to_string(kvDimNum) + "D").c_str(),
+                "The shape dim of k_cache must be 4D when layout_kv is PA_COMBINE_C4");
+            return ge::GRAPH_FAILED;
+        }
+        blockNum_ = kvShape.GetDim(0);
+        blockSize_ = kvShape.GetDim(1);
+        n2Size_ = kvShape.GetDim(2);
+        kvDtile_ = kvShape.GetDim(3);
     } else { // PA_NZ
         if (kvDimNum != 5) {
             OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(opName_, K_CACHE_NAME, (std::to_string(kvDimNum) + "D").c_str(),
@@ -337,26 +358,29 @@ ge::graphStatus QfmlaInfoParser::ParseAxisInfo()
     // 仅在属性真正缺失时使用默认值。显式传入 0/负数必须保留给 checker 抦截。
     headDimV_ = (opParamInfo_.headDimV != nullptr) ? *opParamInfo_.headDimV : 512;
 
-    // q_descale shape: BSND->(B,Q_S,Q_N), BNSD->(B,Q_N,Q_S), TND->(Q_T,Q_N)
-    size_t qDescaleDimNum = opParamInfo_.qDescale.shape->GetStorageShape().GetDimNum();
-    size_t expectDim = (layoutQ_ == QfmlaLayout::TND) ? 2 : 3;
-    if (qDescaleDimNum != expectDim) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
-            opName_, Q_DESCALE_NAME, (std::to_string(qDescaleDimNum) + "D").c_str(),
-            (std::string("In MLA_FP8_FULLQUANT scenario, the shape dim of q_descale must be ") +
-             std::to_string(expectDim) + "D")
-                .c_str());
-        return ge::GRAPH_FAILED;
-    }
+    // descale shape 校验仅 mode=1 适用; mode=2 无 descale 输入(存在性由 QuantChecker 拦截)
+    if (quantMode_ == QfmlaQuantMode::MLA_FP8_E4M3_FULLQUANT) {
+        // q_descale shape: BSND->(B,Q_S,Q_N), BNSD->(B,Q_N,Q_S), TND->(Q_T,Q_N)
+        size_t qDescaleDimNum = opParamInfo_.qDescale.shape->GetStorageShape().GetDimNum();
+        size_t expectDim = (layoutQ_ == QfmlaLayout::TND) ? 2 : 3;
+        if (qDescaleDimNum != expectDim) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
+                opName_, Q_DESCALE_NAME, (std::to_string(qDescaleDimNum) + "D").c_str(),
+                (std::string("In MLA_FP8_FULLQUANT scenario, the shape dim of q_descale must be ") +
+                 std::to_string(expectDim) + "D")
+                    .c_str());
+            return ge::GRAPH_FAILED;
+        }
 
-    // k_descale: per-tensor量化, 1D (1,)
-    if (opParamInfo_.kDescale.shape->GetStorageShape().GetDimNum() != 1 ||
-        opParamInfo_.kDescale.shape->GetStorageShape().GetShapeSize() != 1) {
-        OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
-            opName_, K_DESCALE_NAME,
-            (std::to_string(opParamInfo_.kDescale.shape->GetStorageShape().GetDimNum()) + "D").c_str(),
-            "k_descale is per-tensor quantization, shape must be (1,)");
-        return ge::GRAPH_FAILED;
+        // k_descale: per-tensor量化, 1D (1,)
+        if (opParamInfo_.kDescale.shape->GetStorageShape().GetDimNum() != 1 ||
+            opParamInfo_.kDescale.shape->GetStorageShape().GetShapeSize() != 1) {
+            OP_LOGE_FOR_INVALID_SHAPEDIM_WITH_REASON(
+                opName_, K_DESCALE_NAME,
+                (std::to_string(opParamInfo_.kDescale.shape->GetStorageShape().GetDimNum()) + "D").c_str(),
+                "k_descale is per-tensor quantization, shape must be (1,)");
+            return ge::GRAPH_FAILED;
+        }
     }
 
     maxSeqQ_ = (opParamInfo_.maxSeqlenQ != nullptr) ? *opParamInfo_.maxSeqlenQ : -1;
@@ -410,6 +434,7 @@ void QfmlaInfoParser::GenerateInfo(QfmlaTilingInfo& qfmlaInfo)
     qfmlaInfo.blockSize = blockSize_;
     qfmlaInfo.maxBlockNumPerBatch = maxBlockNumPerBatch_;
     qfmlaInfo.totalBlockNum = blockNum_;
+    qfmlaInfo.kvDtile = kvDtile_;
 
     qfmlaInfo.maskMode = maskMode_;
     qfmlaInfo.attnMaskFlag = attnMaskFlag_;

@@ -126,6 +126,10 @@ NpuArch MlaPrologTilingCheck::GetCurNpuArch() const
 bool MlaPrologTilingCheck::CheckAttrsRange() const
 {
     if (std::strncmp(context_.opType, V3_OP_NAME, OP_NAME_LEN) == 0) {
+        // C4(MXFP4): kv=4 走独立属性校验分支，既有模式校验零改动
+        if (*context_.kvQuantMode == static_cast<int64_t>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
+            return CheckAttrsRangeMxfp4();
+        }
         if (GetCurNpuArch() == NpuArch::DAV_3510 || GetCurNpuArch() == NpuArch::DAV_9201) {
             const std::unordered_set<uint32_t> supportedWeightQuantMode{0U, 1U, 2U, 3U, 4U, 5U};
             OP_CHECK_IF(supportedWeightQuantMode.find(*context_.weightQuantMode) == supportedWeightQuantMode.end(),
@@ -168,6 +172,42 @@ bool MlaPrologTilingCheck::CheckAttrsRange() const
         OP_CHECK_IF(supportedTileSize.find(*context_.tileSize) == supportedTileSize.end(),
                     OP_LOGE_FOR_INVALID_VALUE(context_.opName, "TileSize", std::to_string(*context_.tileSize), "128"),
                     return false);
+    }
+    return true;
+}
+
+bool MlaPrologTilingCheck::CheckAttrsRangeMxfp4() const
+{
+    // C4(MXFP4) 仅支持 ascend950(DAV_3510)：BF16 权重 + query 不量化 + COMBINE 强制组合 + tileSize=32
+    if (GetCurNpuArch() != NpuArch::DAV_3510) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_.opName, "kvCacheQuantMode",
+                                              std::to_string(*context_.kvQuantMode),
+                                              "kvCacheQuantMode=4 (PER_BLOCK_MXFP4) is only supported on ascend950");
+        return false;
+    }
+    if (*context_.weightQuantMode != static_cast<int64_t>(WEIGHT_QUANT_MODE::NO_QUANT)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_.opName, "weightQuantMode",
+                                              std::to_string(*context_.weightQuantMode),
+                                              "When kvCacheQuantMode=4, weightQuantMode must be 0");
+        return false;
+    }
+    if (*context_.queryQuantMode != static_cast<int64_t>(QUERY_QUANT_MODE::NO_QUANT)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_.opName, "queryQuantMode",
+                                              std::to_string(*context_.queryQuantMode),
+                                              "When kvCacheQuantMode=4, queryQuantMode must be 0");
+        return false;
+    }
+    if (*context_.ckvkrRepoMode != static_cast<int64_t>(CKVKR_REPO_MODE::COMBINE) ||
+        *context_.quantScaleRepoMode != static_cast<int64_t>(QUANT_SCALE_REPO_MODE::COMBINE)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_.opName, "ckvkrRepoMode/quantScaleRepoMode",
+                                              std::to_string(*context_.ckvkrRepoMode) + "/" +
+                                                  std::to_string(*context_.quantScaleRepoMode),
+                                              "When kvCacheQuantMode=4, both must be COMBINE(1)");
+        return false;
+    }
+    if (*context_.tileSize != 32) {
+        OP_LOGE_FOR_INVALID_VALUE(context_.opName, "TileSize", std::to_string(*context_.tileSize), "32");
+        return false;
     }
     return true;
 }
@@ -338,6 +378,23 @@ ge::graphStatus MlaPrologTilingCheck::CheckDSize() const
 ge::graphStatus MlaPrologTilingCheck::CheckDtileSize() const
 {
     if (std::strncmp(context_.opType, V3_OP_NAME, OP_NAME_LEN) == 0) {
+        // C4(MXFP4): Dtile = ckv FP4 字节(Hckv/2) + krope BF16 字节(Dr*2) + E8M0 scale 字节(Hckv/tileSize*1)
+        if (*(context_.kvQuantMode) == static_cast<int>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
+            uint32_t mxfp4DtileSize = baseShapeInfo_.hckvSize / 2U;
+            if (*(context_.ckvkrRepoMode) == static_cast<int>(CKVKR_REPO_MODE::COMBINE)) {
+                mxfp4DtileSize += baseShapeInfo_.drSize * DTYPE_TO_SIZE.at(ge::DT_BF16);
+            }
+            if (*(context_.quantScaleRepoMode) == static_cast<int>(QUANT_SCALE_REPO_MODE::COMBINE)) {
+                mxfp4DtileSize += baseShapeInfo_.hckvSize / static_cast<uint32_t>(*(context_.tileSize));
+            }
+            OP_CHECK_IF(baseShapeInfo_.dtileSize != mxfp4DtileSize,
+                        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                            context_.opName, "dtileSize", std::to_string(baseShapeInfo_.dtileSize),
+                            "when kvQuantMode is PER_BLOCK_MXFP4, dtileSize allows only " +
+                                std::to_string(mxfp4DtileSize)),
+                        return ge::GRAPH_FAILED);
+            return ge::GRAPH_SUCCESS;
+        }
         uint32_t supportedDtileSize = baseShapeInfo_.hckvSize;
         if (*(context_.ckvkrRepoMode) == static_cast<int>(CKVKR_REPO_MODE::COMBINE)) {
             supportedDtileSize +=
@@ -589,6 +646,12 @@ void MlaPrologTilingCheck::FillQueryNormDtypes()
 
 void MlaPrologTilingCheck::FillScenarioParamInfo()
 {
+    // C4(MXFP4): kv=4 复用 per-tile 家族 QUANT_MODE 值，期望参数按实际 attr 走独立 Fill 分支
+    if (context_.kvQuantMode != nullptr &&
+        *context_.kvQuantMode == static_cast<int64_t>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
+        FillMxfp4KVPertileQuantParamInfo();
+        return;
+    }
     using FillFunc = void (MlaPrologTilingCheck::*)();
     static const std::unordered_map<QUANT_MODE, FillFunc> dispatchTable = {
         {QUANT_MODE::NO_QUANT, &MlaPrologTilingCheck::FillNonQuantParamInfo},
@@ -839,6 +902,15 @@ void MlaPrologTilingCheck::FillHIF8FullKVPertileQuantParamInfo()
     FillFullKVPertileQuantParamInfo();
     expectedParamInfo_.erase(K_NOPE_CLIP_ALPHA_NAME);
     expectedParamInfo_[K_NOPE_CLIP_ALPHA_NAME].isValid = false;
+}
+
+void MlaPrologTilingCheck::FillMxfp4KVPertileQuantParamInfo()
+{
+    // C4(MXFP4): BF16 权重/tokenX/query/krope（同非量化），kv_cache 为 UINT8 字节载体；
+    // MX 共享指数法无需 clipAlpha/quantScaleCkv 等可选量化参数
+    FillNonQuantParamInfo();
+    expectedParamInfo_[KV_CACHE_NAME].dtype = ge::DT_UINT8;
+    expectedParamInfo_[KV_CACHE_OUT_NAME].dtype = ge::DT_UINT8;
 }
 
 void MlaPrologTilingCheck::GenActualParamInfo()
@@ -1178,6 +1250,12 @@ bool MlaPrologTilingCheck::CheckCacheIndex() const
 
 bool MlaPrologTilingCheck::CheckKvCache() const
 {
+    // C4(MXFP4): kv=4 时 kv_cache 为 UINT8 字节载体（COMBINE 400B 行），独立分支校验
+    if (context_.kvQuantMode != nullptr &&
+        *context_.kvQuantMode == static_cast<int64_t>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
+        return IsSingleParamValid(context_.kvCache, KV_CACHE_NAME, {ge::DT_UINT8},
+                                  {ge::FORMAT_ND, ge::FORMAT_NCHW}, {4});
+    }
     if (GetCurNpuArch() == NpuArch::DAV_3510 || GetCurNpuArch() == NpuArch::DAV_9201) {
         if (!std::strncmp(context_.opType, V3_OP_NAME, OP_NAME_LEN) == 0) {
             return IsSingleParamValid(context_.kvCache, KV_CACHE_NAME, {ge::DT_BF16, ge::DT_INT8},
@@ -1266,6 +1344,14 @@ bool MlaPrologTilingCheck::CheckCacheModeParamShape() const
 ge::graphStatus MlaPrologTilingCheck::CheckCacheMode() const
 {
     if (!std::strncmp(context_.opType, V3_OP_NAME, OP_NAME_LEN) == 0) {
+        // C4(MXFP4): kv=4 首期仅支持 PA_BSND（旧模式无 kvQuantMode attr，指针为空须跳过）
+        if (context_.kvQuantMode != nullptr &&
+            *(context_.kvQuantMode) == static_cast<int>(KV_QUANT_MODE::PER_BLOCK_MXFP4) &&
+            std::strncmp(context_.cacheMode, CACHE_MODE_PA_BSND, CACHE_MODE_LEN) != 0) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context_.opName, "cacheMode", std::string(context_.cacheMode),
+                                                  "When kvQuantMode is PER_BLOCK_MXFP4, cacheMode must be PA_BSND");
+            return ge::GRAPH_FAILED;
+        }
         if (std::strncmp(context_.cacheMode, CACHE_MODE_PA_BSND, CACHE_MODE_LEN) != 0 &&
             std::strncmp(context_.cacheMode, CACHE_MODE_PA_NZ, CACHE_MODE_LEN) != 0) {
             OP_LOGE_FOR_INVALID_VALUE(context_.opName, "cacheMode", std::string(context_.cacheMode),

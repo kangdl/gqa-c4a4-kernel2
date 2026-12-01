@@ -45,12 +45,19 @@ ge::graphStatus CommonChecker::CheckSingleParaLayout(const QfmlaTilingInfo& qfml
                     "Currently only layout_q=TND is supported, BSND/BNSD/TND_NTD are not supported"),
                 return ge::GRAPH_FAILED);
 
-    // layout_kv: 支持 PA_BBND/PA_BNBD/PA_NZ (parser 已校验枚举合法性，此处补检查)
-    OP_CHECK_IF(qfmlaInfo.layoutKv != QfmlaKvLayout::PA_BBND && qfmlaInfo.layoutKv != QfmlaKvLayout::PA_BNBD &&
-                    qfmlaInfo.layoutKv != QfmlaKvLayout::PA_NZ,
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName, "layout_kv", "invalid",
-                                                      "layout_kv must be PA_BBND/PA_BNBD/PA_NZ"),
-                return ge::GRAPH_FAILED);
+    // layout_kv: mode=1 支持 PA_BBND/PA_BNBD/PA_NZ; mode=2(A16C4) 仅 PA_COMBINE_C4
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        OP_CHECK_IF(qfmlaInfo.layoutKv != QfmlaKvLayout::PA_COMBINE_C4,
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName, "layout_kv", "invalid",
+                                                          "layout_kv must be PA_COMBINE_C4 when quant_mode=2 (A16C4)"),
+                    return ge::GRAPH_FAILED);
+    } else {
+        OP_CHECK_IF(qfmlaInfo.layoutKv != QfmlaKvLayout::PA_BBND && qfmlaInfo.layoutKv != QfmlaKvLayout::PA_BNBD &&
+                        qfmlaInfo.layoutKv != QfmlaKvLayout::PA_NZ,
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName, "layout_kv", "invalid",
+                                                          "layout_kv must be PA_BBND/PA_BNBD/PA_NZ"),
+                    return ge::GRAPH_FAILED);
+    }
 
     // 当前 MLA 只支持 TND 输入和 TND 输出。枚举解析与能力校验分层，避免非法字符串与
     // “枚举合法但当前不支持”混成同一类报错。
@@ -68,18 +75,33 @@ ge::graphStatus CommonChecker::CheckSingleParaLayout(const QfmlaTilingInfo& qfml
 ge::graphStatus CommonChecker::CheckSingleParaDtype(const QfmlaTilingInfo& qfmlaInfo)
 {
     const char* opName = qfmlaInfo.opName;
-    // q: 仅支持 float8_e4m3fn (不支持 hifloat8)
-    OP_CHECK_IF(qfmlaInfo.qType != ge::DT_FLOAT8_E4M3FN,
-                OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-                    opName, "q", ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.qType).c_str(),
-                    "In MLA scenario, dtype of q must be float8_e4m3fn (hifloat8 is not supported)"),
-                return ge::GRAPH_FAILED);
-    // k_cache: 仅支持 float8_e4m3fn
-    OP_CHECK_IF(qfmlaInfo.kvType != ge::DT_FLOAT8_E4M3FN,
-                OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
-                    opName, K_CACHE_NAME, ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.kvType).c_str(),
-                    "In MLA scenario, dtype of k_cache must be float8_e4m3fn (hifloat8 is not supported)"),
-                return ge::GRAPH_FAILED);
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        // mode=2(A16C4): q 必须 BF16, k_cache 必须 UINT8(COMBINE 字节载体)
+        OP_CHECK_IF(qfmlaInfo.qType != ge::DT_BF16,
+                    OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                        opName, "q", ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.qType).c_str(),
+                        "When quant_mode=2 (A16C4), dtype of q must be bfloat16"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(qfmlaInfo.kvType != ge::DT_UINT8,
+                    OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                        opName, K_CACHE_NAME, ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.kvType).c_str(),
+                        "When quant_mode=2 (A16C4), dtype of k_cache must be uint8 "
+                        "(COMBINE_C4 byte carrier: ckv_fp4 + krope_bf16 + e8m0 scale)"),
+                    return ge::GRAPH_FAILED);
+    } else {
+        // mode=1: q 仅支持 float8_e4m3fn (不支持 hifloat8)
+        OP_CHECK_IF(qfmlaInfo.qType != ge::DT_FLOAT8_E4M3FN,
+                    OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                        opName, "q", ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.qType).c_str(),
+                        "In MLA scenario, dtype of q must be float8_e4m3fn (hifloat8 is not supported)"),
+                    return ge::GRAPH_FAILED);
+        // k_cache: 仅支持 float8_e4m3fn
+        OP_CHECK_IF(qfmlaInfo.kvType != ge::DT_FLOAT8_E4M3FN,
+                    OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                        opName, K_CACHE_NAME, ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.kvType).c_str(),
+                        "In MLA scenario, dtype of k_cache must be float8_e4m3fn (hifloat8 is not supported)"),
+                    return ge::GRAPH_FAILED);
+    }
     // attn_out: 仅支持 bfloat16
     OP_CHECK_IF(qfmlaInfo.outType != ge::DT_BF16,
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(opName, ATTN_OUT_NAME,
@@ -232,8 +254,17 @@ ge::graphStatus CommonChecker::CheckAxis(const QfmlaTilingInfo& qfmlaInfo)
                 OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName, "q", std::to_string(qfmlaInfo.qTSize).c_str(),
                                                       "Q_T must be >= 0"),
                 return ge::GRAPH_FAILED);
-    // k_cache D 维度校验: head_dim_qk=576
+    // k_cache D 维度校验: mode=1 head_dim_qk=576; mode=2 COMBINE 行字节宽度=400
     const auto& kCacheShape = qfmlaInfo.opParamInfo.kCache.shape->GetStorageShape();
+    if (qfmlaInfo.layoutKv == QfmlaKvLayout::PA_COMBINE_C4) {
+        OP_CHECK_IF(qfmlaInfo.kvDtile != QFMLA_COMBINE_C4_DTILE,
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                        opName, K_CACHE_NAME, std::to_string(qfmlaInfo.kvDtile).c_str(),
+                        "When layout_kv is PA_COMBINE_C4, the last axis (row byte width) must be 400 "
+                        "(ckv_fp4 256B + krope_bf16 128B + e8m0 scale 16B)"),
+                    return ge::GRAPH_FAILED);
+        return ge::GRAPH_SUCCESS;
+    }
     int64_t kCacheD = 0;
     if (qfmlaInfo.layoutKv == QfmlaKvLayout::PA_BBND || qfmlaInfo.layoutKv == QfmlaKvLayout::PA_BNBD) {
         kCacheD = static_cast<int64_t>(kCacheShape.GetDim(3));
@@ -307,6 +338,10 @@ ge::graphStatus CommonChecker::CheckFeature(const QfmlaTilingInfo& qfmlaInfo)
 
 ge::graphStatus CommonChecker::CheckDtypeConsistency(const QfmlaTilingInfo& qfmlaInfo)
 {
+    // mode=2(A16C4): q=BF16 与 k_cache=UINT8 异构组合, 不适用同 dtype 约束
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        return ge::GRAPH_SUCCESS;
+    }
     OP_CHECK_IF(qfmlaInfo.qType != qfmlaInfo.kvType,
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
                     qfmlaInfo.opName, K_CACHE_NAME, ge::TypeUtils::DataTypeToSerialString(qfmlaInfo.kvType).c_str(),

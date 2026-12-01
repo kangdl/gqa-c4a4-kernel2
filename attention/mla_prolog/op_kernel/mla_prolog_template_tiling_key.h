@@ -667,6 +667,23 @@ ASCENDC_TPL_SEL(
                          ASCENDC_TPL_SHARED_KERNEL_TYPE_SEL(CV_MODE, ASCENDC_TPL_MIX_AIC_1_1, ASCENDC_TPL_MIX_AIC_1_2),
                          ASCENDC_TPL_TILING_STRUCT_SEL(optiling::MlaPrologTilingData)),
 #endif
+
+// -------------------------- C4(MXFP4) kv per-block32量化（BF16权重，kv_cache UINT8字节载体） --------------------------
+// kv_cache_quant_mode=4 + tileSize=32：QUANT_MODE 复用 per-tile 家族值 5，key 位宽与既有值零改动；
+// 由 ORIG_DTYPE_KV_CACHE==DT_UINT8 区分 FP4 分支（既有 mode5 组合要求 INT8 权重/INT8 kv，不冲突）
+#if ORIG_DTYPE_TOKEN_X == -1 || ORIG_DTYPE_WEIGHT_UQ_QR == -1 || ORIG_DTYPE_KV_CACHE == -1 || \
+    (ORIG_DTYPE_TOKEN_X == DT_BF16 && ORIG_DTYPE_WEIGHT_UQ_QR == DT_BF16 && ORIG_DTYPE_KV_CACHE == DT_UINT8)
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(CACHE_MODE, ASCENDC_TPL_UI_LIST, 1),
+                         ASCENDC_TPL_UINT_SEL(SCENARIO, ASCENDC_TPL_UI_LIST, 2),
+                         ASCENDC_TPL_UINT_SEL(QUANT_MODE, ASCENDC_TPL_UI_LIST, 5),
+                         ASCENDC_TPL_BOOL_SEL(ENABLE_DEQUANT_OPTIONAL, 0),
+                         ASCENDC_TPL_BOOL_SEL(ENABLE_GROUP_COMPUTE_OPTIONAL, 0),
+                         ASCENDC_TPL_UINT_SEL(EMPTY_TENSOR_MODE, ASCENDC_TPL_UI_LIST, 0, 1),
+                         ASCENDC_TPL_UINT_SEL(ACTUAL_SEQ_LEN_MODE, ASCENDC_TPL_UI_LIST, 0),
+                         ASCENDC_TPL_UINT_SEL(SPLIT_M_MODE, ASCENDC_TPL_UI_LIST, 0), MLA_PROLOG_ENABLE_ROPE_SEL,
+                         ASCENDC_TPL_SHARED_KERNEL_TYPE_SEL(CV_MODE, ASCENDC_TPL_MIX_AIC_1_2),
+                         ASCENDC_TPL_TILING_STRUCT_SEL(optiling::MlaPrologTilingData)),
+#endif
 #endif
 
     // -------------------------- 空tensor场景 --------------------------

@@ -85,8 +85,10 @@ inline aclnnStatus QuantFlashMlaMetadataCheck::CheckBaseAttr(int64_t maxSeqlenQ,
                                                              int64_t quantMode, const char* layoutQ)
 {
     constexpr int64_t MLA_FP8_E4M3_FULLQUANT = 1;
-    CHECK_COND(quantMode == MLA_FP8_E4M3_FULLQUANT, ACLNN_ERR_RUNTIME_ERROR,
-               "quantMode only supports 1 (MLA_FP8_E4M3_FULLQUANT), but got %ld", quantMode);
+    constexpr int64_t MLA_A16C4_MXFP4_PERBLOCK32 = 2;
+    CHECK_COND(quantMode == MLA_FP8_E4M3_FULLQUANT || quantMode == MLA_A16C4_MXFP4_PERBLOCK32, ACLNN_ERR_RUNTIME_ERROR,
+               "quantMode only supports 1 (MLA_FP8_E4M3_FULLQUANT) or 2 (MLA_A16C4_MXFP4_PERBLOCK32), but got %ld",
+               quantMode);
 
     // -1表示未传; 显式传入时序列长度必须大于0。Q侧当前最大支持16。
     // 场景相关的存在性约束由 CheckExistency(特性交叉校验)负责: TND时与seqused_q至少传1个

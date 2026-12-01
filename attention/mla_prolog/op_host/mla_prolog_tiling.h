@@ -213,15 +213,17 @@ enum class KV_QUANT_MODE : uint8_t {
     NO_QUANT = 0,
     PER_TENSOR = 1,
     PER_CHANNEL = 2,
-    PER_TILE = 3
+    PER_TILE = 3,
+    PER_BLOCK_MXFP4 = 4 // C4: ckv 沿 head_dim 每 32 通道 MXFP4(E2M1+E8M0) 动态量化，COMBINE 写入，tileSize=32
 };
 
 // weightQuantMode(0-5) × kvQuantMode(0-3) → QUANT_MODE 双重哈希查找表
 // 外层 Key 是 weightQuantMode，内层 Key 是 kvQuantMode，Value 是 QUANT_MODE
 // 只存放合法组合，查不到即非法（含越界与组合非法）
 inline const std::unordered_map<int, std::unordered_map<int, QUANT_MODE>> QUANT_MODE_HASH_TABLE = {
-    // wq=0 NO_QUANT: 合法 kv 仅 {0}
-    {0, {{0, QUANT_MODE::NO_QUANT}}},
+    // wq=0 NO_QUANT: 合法 kv 仅 {0}；C4 新增 kv=4(MXFP4)，复用 per-tile 家族 QUANT_MODE 值，
+    // kernel 侧以 ORIG_DTYPE_KV_CACHE==DT_UINT8 区分 FP4 分支，既有 key 值零改动
+    {0, {{0, QUANT_MODE::NO_QUANT}, {4, QUANT_MODE::PARTIAL_QUANT_KV_QUANT_PER_TILE}}},
     // wq=1 PARTIAL: 合法 kv 为 {0, 2, 3}
     {1,
      {{0, QUANT_MODE::PARTIAL_QUANT_KV_NO_QUANT},

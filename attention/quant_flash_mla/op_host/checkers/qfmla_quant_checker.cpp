@@ -34,17 +34,23 @@ using namespace Ops::Base;
 
 ge::graphStatus QuantChecker::CheckSingleParaQuantMode(const QfmlaTilingInfo& qfmlaInfo)
 {
-    // quant_mode: 当前仅支持 1 (MLA_FP8_E4M3_FULLQUANT), 不支持 0 (HIF8)
-    OP_CHECK_IF(qfmlaInfo.quantMode != QfmlaQuantMode::MLA_FP8_E4M3_FULLQUANT,
+    // quant_mode: 支持 1 (MLA_FP8_E4M3_FULLQUANT) 与 2 (MLA_A16C4_MXFP4_PERBLOCK32), 不支持 0 (HIF8)
+    OP_CHECK_IF(qfmlaInfo.quantMode != QfmlaQuantMode::MLA_FP8_E4M3_FULLQUANT &&
+                    qfmlaInfo.quantMode != QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32,
                 OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                     qfmlaInfo.opName, "quant_mode", std::to_string(static_cast<int64_t>(qfmlaInfo.quantMode)).c_str(),
-                    "quant_mode must be 1 (MLA_FP8_E4M3_FULLQUANT), HIF8 (quant_mode=0) is not supported"),
+                    "quant_mode must be 1 (MLA_FP8_E4M3_FULLQUANT) or 2 (MLA_A16C4_MXFP4_PERBLOCK32), "
+                    "HIF8 (quant_mode=0) is not supported"),
                 return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus QuantChecker::CheckSingleParaQDescale(const QfmlaTilingInfo& qfmlaInfo)
 {
+    // mode=2(A16C4): Q 为 BF16 不量化, 无 q_descale 输入, 跳过 dtype/format 校验
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        return ge::GRAPH_SUCCESS;
+    }
     const char* opName = qfmlaInfo.opName;
     // q_descale dtype: float32
     OP_CHECK_IF(qfmlaInfo.opParamInfo.qDescale.desc->GetDataType() != ge::DT_FLOAT,
@@ -62,6 +68,10 @@ ge::graphStatus QuantChecker::CheckSingleParaQDescale(const QfmlaTilingInfo& qfm
 
 ge::graphStatus QuantChecker::CheckSingleParaKDescale(const QfmlaTilingInfo& qfmlaInfo)
 {
+    // mode=2(A16C4): scale 内联于 COMBINE 行, 无 k_descale 输入, 跳过 dtype/format 校验
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        return ge::GRAPH_SUCCESS;
+    }
     const char* opName = qfmlaInfo.opName;
     // k_descale dtype: float32
     OP_CHECK_IF(qfmlaInfo.opParamInfo.kDescale.desc->GetDataType() != ge::DT_FLOAT,
@@ -93,7 +103,26 @@ ge::graphStatus QuantChecker::CheckSinglePara(const QfmlaTilingInfo& qfmlaInfo)
 
 ge::graphStatus QuantChecker::CheckParaExistence(const QfmlaTilingInfo& qfmlaInfo)
 {
-    // q_descale, k_descale 为必选参数 (parser 已检查, 此处补检查)
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        // mode=2: q_descale/k_descale 必须为空（Q 不量化, K scale 内联 COMBINE 行）。
+        // 框架对未传入的 OPTIONAL 输入生成空 placeholder（desc 非空但 shape 为空），须按 shape 判空。
+        auto isAbsent = [](const QfmlaTensorInfo& t) {
+            return t.desc == nullptr || t.shape == nullptr ||
+                   t.shape->GetStorageShape().GetDimNum() == 0 || t.shape->GetStorageShape().GetShapeSize() == 0;
+        };
+        OP_CHECK_IF(!isAbsent(qfmlaInfo.opParamInfo.qDescale),
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(qfmlaInfo.opName, Q_DESCALE_NAME, "provided",
+                                                          "q_descale must not be provided when quant_mode=2 "
+                                                          "(A16C4: Q is BF16, no quantization)"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(!isAbsent(qfmlaInfo.opParamInfo.kDescale),
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(qfmlaInfo.opName, K_DESCALE_NAME, "provided",
+                                                          "k_descale must not be provided when quant_mode=2 "
+                                                          "(A16C4: E8M0 scale is inline in COMBINE_C4 cache row)"),
+                    return ge::GRAPH_FAILED);
+        return ge::GRAPH_SUCCESS;
+    }
+    // mode=1: q_descale, k_descale 为必选参数 (parser 已检查, 此处补检查)
     OP_CHECK_IF(qfmlaInfo.opParamInfo.qDescale.desc == nullptr || qfmlaInfo.opParamInfo.qDescale.shape == nullptr,
                 OP_LOGE_WITH_INVALID_INPUT(qfmlaInfo.opName, Q_DESCALE_NAME), return ge::GRAPH_FAILED);
     OP_CHECK_IF(qfmlaInfo.opParamInfo.kDescale.desc == nullptr || qfmlaInfo.opParamInfo.kDescale.shape == nullptr,
@@ -119,6 +148,10 @@ ge::graphStatus QuantChecker::CheckFeature(const QfmlaTilingInfo& qfmlaInfo)
 
 ge::graphStatus QuantChecker::CheckQDescaleShape(const QfmlaTilingInfo& qfmlaInfo)
 {
+    // mode=2 无 q_descale, shape 校验仅 mode=1 适用
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        return ge::GRAPH_SUCCESS;
+    }
     const char* opName = qfmlaInfo.opName;
     // TND 时 q_descale shape 为 (Q_T, Q_N)
     const auto& qDescaleShape = qfmlaInfo.opParamInfo.qDescale.shape->GetStorageShape();
@@ -137,6 +170,10 @@ ge::graphStatus QuantChecker::CheckQDescaleShape(const QfmlaTilingInfo& qfmlaInf
 
 ge::graphStatus QuantChecker::CheckKDescaleShape(const QfmlaTilingInfo& qfmlaInfo)
 {
+    // mode=2 无 k_descale, shape 校验仅 mode=1 适用
+    if (qfmlaInfo.quantMode == QfmlaQuantMode::MLA_A16C4_MXFP4_PERBLOCK32) {
+        return ge::GRAPH_SUCCESS;
+    }
     const char* opName = qfmlaInfo.opName;
     // k_descale 为 per-tensor 静态量化，shape 固定为 (1,)
     const auto& kDescaleShape = qfmlaInfo.opParamInfo.kDescale.shape->GetStorageShape();

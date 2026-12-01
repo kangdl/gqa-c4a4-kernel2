@@ -134,6 +134,16 @@ bool CheckWeightQuantModeValidity(int64_t weightQuantMode)
 
 bool CheckKvCacheQuantModeValidity(int64_t weightQuantMode, int64_t kvCacheQuantMode)
 {
+    // C4(MXFP4): kvCacheQuantMode=4 仅允许 ascend950(DAV_3510) + weightQuantMode=0，独立分支放行
+    if (kvCacheQuantMode == 4LL) {
+        if (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510 && weightQuantMode == 0LL) {
+            return true;
+        }
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            "MlaPrologV3", "kvCacheQuantMode", std::to_string(kvCacheQuantMode),
+            "kvCacheQuantMode=4 (PER_BLOCK_MXFP4) requires weightQuantMode=0 on ascend950");
+        return false;
+    }
     std::map<int64_t, std::set<int64_t>> kvQuantMap;
     if (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510) {
         kvQuantMap = {

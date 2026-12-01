@@ -33,7 +33,8 @@ at::Tensor quant_flash_mla_metadata(const at::Tensor& cache_seqlens, int64_t num
 }
 
 std::tuple<at::Tensor, at::Tensor> quant_flash_mla(
-    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& q_descale, const at::Tensor& k_descale,
+    const at::Tensor& q, const at::Tensor& k_cache, const c10::optional<at::Tensor>& q_descale,
+    const c10::optional<at::Tensor>& k_descale,
     const at::Tensor& block_table, const at::Tensor& cache_seqlens, int64_t quant_mode,
     const c10::optional<at::Tensor>& cu_seqlens_q, const c10::optional<at::Tensor>& seqused_q,
     const c10::optional<at::Tensor>& attn_mask, const c10::optional<at::Tensor>& metadata, int64_t head_dim_v,

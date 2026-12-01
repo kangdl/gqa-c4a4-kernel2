@@ -118,6 +118,22 @@ __global__ __aicore__ void mla_prolog_v3(
                 queryOut, queryRopeOut, dequantScaleQNopeOut, queryNormOut, dequantScaleQNormOut, workspace);
         op.Process();
     } else if constexpr (static_cast<SCENARIO>(Scenario) == SCENARIO::QUANT &&
+                         static_cast<QUANT_MODE>(QuantMode) == QUANT_MODE::PARTIAL_QUANT_KV_QUANT_PERTILE &&
+                         ORIG_DTYPE_KV_CACHE == DT_UINT8) {
+        // C4(MXFP4): kv_cache_quant_mode=4 + tileSize=32，BF16 权重 + ckv per-block32 FP4 量化，
+        // kv_cache 为 UINT8 字节载体（COMBINE 400B 行），query 通路保持 BF16 不量化。
+        // 仅 arch35(ascend950) 实例化；arch92 侧 host 校验拒绝 kv=4，此分支为空实现。
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        MlaPrologVecS1CubS2<MLAPType<bfloat16_t, bfloat16_t, uint8_t, float, cacheMode, EnableDequantOpt,
+                                     EnableGroupComputeOpt, emptyMode, actualSeqLenMode, true, cvRatio, EnableRope>>
+            op(&pipe, tilingData, tilingDataBaseParams);
+        op.Init(tokenX, weightDq, weightUqQr, weightUk, weightDkvKr, rmsnormGammaCq, rmsnormGammaCkv, ropeSin, ropeCos,
+                cacheIndex, kvCacheOut, krCacheOut, dequantScaleX, dequantScaleWDq, dequantScaleWUqQr,
+                dequantScaleWDkvKr, quantScaleCkv, quantScaleCkr, smoothScalesCq, actualSeqLen, kNopeClipAlpha,
+                queryOut, queryRopeOut, dequantScaleQNopeOut, queryNormOut, dequantScaleQNormOut, workspace);
+        op.Process();
+#endif
+    } else if constexpr (static_cast<SCENARIO>(Scenario) == SCENARIO::QUANT &&
                          static_cast<QUANT_MODE>(QuantMode) == QUANT_MODE::PARTIAL_QUANT_KV_QUANT_PERTILE) {
         MlaPrologVecS1CubS2<MLAPType<bfloat16_t, int8_t, int8_t, float, cacheMode, EnableDequantOpt,
                                      EnableGroupComputeOpt, emptyMode, actualSeqLenMode, true, cvRatio, EnableRope>>

@@ -57,6 +57,14 @@ ASCENDC_TPL_SEL(
         ASCENDC_TPL_BOOL_SEL(HasAttenMask, false, true),
         ASCENDC_TPL_UINT_SEL(KvLayoutType, ASCENDC_TPL_UI_LIST, KvLayoutType_PA_BBND, KvLayoutType_PA_BNBD,
                              KvLayoutType_PA_NZ),
+        ASCENDC_TPL_BOOL_SEL(IsFd, false, true), ASCENDC_TPL_TILING_STRUCT_SEL(QuantFlashMlaTilingData)),
+    // A16C4 (Q BF16 + KV COMBINE_C4 MXFP4 per-block32, dequant-to-BF16, S2Inner=128)
+    ASCENDC_TPL_ARGS_SEL(
+        ASCENDC_TPL_UINT_SEL(InOutLayoutType, ASCENDC_TPL_UI_LIST, InOutLayoutType_TND_TND),
+        ASCENDC_TPL_UINT_SEL(Config, ASCENDC_TPL_UI_LIST, Config_S1Aligned64_S2Aligned128_DAligned576_DVAligned512),
+        ASCENDC_TPL_UINT_SEL(QuantMode, ASCENDC_TPL_UI_LIST, QFMLA_MLA_A16C4_MXFP4_PERBLOCK32),
+        ASCENDC_TPL_BOOL_SEL(HasAttenMask, false, true),
+        ASCENDC_TPL_UINT_SEL(KvLayoutType, ASCENDC_TPL_UI_LIST, KvLayoutType_PA_COMBINE_C4),
         ASCENDC_TPL_BOOL_SEL(IsFd, false, true), ASCENDC_TPL_TILING_STRUCT_SEL(QuantFlashMlaTilingData)));
 
 #endif // TEMPLATE_TILING_KEY_QUANT_FLASH_MLA_H_

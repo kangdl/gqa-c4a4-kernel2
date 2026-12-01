@@ -231,19 +231,27 @@ bool QuantFlashMlaMetadataCpuKernel::ParamsInit()
     baseInfo.layoutQuery = ConvertToLayout(layoutQ_);
     // KV cache为PA布局, 分核侧统一按BSND处理
     baseInfo.layoutKv = ConvertToLayout("BSND");
-    // MLA量化场景: quantMode 1=FP8_E4M3, 0=HIFLOAT8, 按量化模式设置分核代价估算的数据类型(均为1字节)
+    // MLA量化场景: quantMode 1=FP8_E4M3, 0=HIFLOAT8, 2=A16C4(Q BF16 + KV MXFP4 COMBINE行)。
+    // 分核代价估算按操作数 dtype 字节数近似: mode=2 Q=BF16(2B), KV≈FP4(0.5B, COMBINE行400B/token近似)。
     load_balance::DataType quantDtype = (quantMode_ == 1) ? load_balance::DataType::FP8_E4M3FN :
                                         (quantMode_ == 0) ? load_balance::DataType::HIFP8 :
                                                             load_balance::DataType::INT8;
     baseInfo.queryType = quantDtype;
     baseInfo.kvType = quantDtype;
+    if (quantMode_ == 2) {
+        baseInfo.queryType = load_balance::DataType::BF16;
+        baseInfo.kvType = load_balance::DataType::FP4_E2M1;
+    }
 
-    // MLA固定切分: SOuter=32, SInner=256 (与QFMLA kernel保持一致)
+    // MLA固定切分: SOuter=32, SInner=256 (与QFMLA kernel保持一致); mode=2(A16C4) SInner=128
     s2BaseSize_ = 256U;                                // SInner
     mBaseSize_ = NUM_32 * (aivCoreNum_ / aicCoreNum_); // SOuter * cvRatio
     if (socVersion_.find("Ascend960") != std::string::npos) {
         s2BaseSize_ = NUM_256; // SInner
         mBaseSize_ = NUM_64;   // SOuter * cvRatio
+    }
+    if (quantMode_ == 2) {
+        s2BaseSize_ = NUM_128; // A16C4: BF16 KV tile, SInner=128（与A16C4 tiling一致）
     }
     param.mBaseSize = mBaseSize_;
     param.s2BaseSize = s2BaseSize_;

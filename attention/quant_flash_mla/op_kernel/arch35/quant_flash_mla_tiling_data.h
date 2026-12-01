@@ -110,6 +110,15 @@ struct QuantFlashMlaEmptyTensorParams {
     uint64_t totalSoftMaxLseOutputSize = 0;
 };
 
+// A16C4 COMBINE_C4 行布局参数（quant_mode=2 专用; 追加于结构尾部, 不影响既有字段偏移）
+// 行布局(UINT8字节载体): [ckv FP4打包 256B | krope BF16 128B | E8M0 scale 16B] = 400B/token
+struct QuantFlashMlaCombineC4Params {
+    uint32_t dTile = 0;         // 行字节宽度, 0表示非COMBINE布局(mode=1)
+    uint32_t kropeOffset = 0;   // krope 段行内字节偏移(256)
+    uint32_t scaleOffset = 0;   // E8M0 scale 段行内字节偏移(384)
+    uint32_t quantGroupSize = 0; // 沿head_dim量化分组(32)
+};
+
 class QuantFlashMlaTilingData {
 public:
     QuantFlashMlaBaseParams baseParams;
@@ -117,6 +126,7 @@ public:
     QuantFlashMlaPageAttentionParams pageAttentionParams;
     QuantFlashMlaWorkspaceParams workspaceParams;
     QuantFlashMlaEmptyTensorParams emptyTensorParams;
+    QuantFlashMlaCombineC4Params combineC4Params;
 };
 
 } // namespace optiling

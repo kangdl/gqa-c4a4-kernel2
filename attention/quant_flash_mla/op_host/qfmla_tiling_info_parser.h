@@ -116,6 +116,7 @@ private:
     int64_t blockSize_ = 0;
     int64_t blockNum_ = 0;
     int64_t maxBlockNumPerBatch_ = 0;
+    int64_t kvDtile_ = 0; // PA_COMBINE_C4 行字节宽度
 
     // seq
     bool cuSeqLenQFlag_ = false;

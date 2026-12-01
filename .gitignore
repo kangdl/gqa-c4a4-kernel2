@@ -60,3 +60,6 @@ pre-commit_reports/
 # Local C4A4 verification report folders (kept locally, not tracked)
 /C4a4Changed-20261126/
 /C4a4withoutChange-20261126/
+
+# Local MLA C4A16 design docs and staged test files (kept locally, not pushed)
+/KANG-MLA-C4A16/
