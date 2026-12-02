@@ -11,9 +11,11 @@
 /*!
  * \file quant_flash_mla_dequant_kv_arch35.h
  * \brief QuantFlashMla A16C4(quant_mode=2) KV反量化通路（arch35专用, 与FP8路径完全隔离）
- *        COMBINE行(UINT8载体400B): [ckv FP4打包256B | krope BF16 128B | E8M0 scale 16B]
- *        AIV: MTE2 GM->UB -> DequantKvVF(FP4xE2M1 -> BF16, x2^(e8m0-127)精确) -> NZ重排 -> MTE3 UB->L1
- *        反量化语义与golden对齐: E2M1格点x2^k在BF16域精确无舍入; krope BF16直通。
+ *        COMBINE行(UINT8载体416B): [ckv FP4打包256B | krope BF16 128B | BF16 scale 32B]
+ *        AIV: MTE2 GM->UB -> DequantKvVF(FP4xE2M1 -> BF16, xBF16 scale 带舍入) -> NZ重排 -> MTE3 UB->L1
+ *        BF16-scale版: scale=bf16(amax/6) 直接以BF16位模式内联行尾, 反量化 E2M1格点xBF16 scale
+ *        引入 2^-8 相对舍入(不再精确); krope BF16直通。特殊值约定由量化侧保证(全零块scale=1.0,
+ *        NaN/Inf块scale=0+码字0), 毒化scale=0xFFFF(NaN)反量化 naturally NaN 触发比对失败。
  */
 
 #ifndef QUANT_FLASH_MLA_DEQUANT_KV_ARCH35_H_
@@ -28,18 +30,18 @@ namespace qfmla_a16c4 {
 using namespace AscendC;
 using namespace AscendC::Reg;
 
-// COMBINE_C4 行布局常量（字节口径, 与host combineC4Params一致）
-constexpr uint32_t COMBINE_DTILE = 400U;        // 行字节宽度
+// COMBINE_C4 行布局常量（字节口径, 与host combineC4Params一致）—— BF16-scale 版
+constexpr uint32_t COMBINE_DTILE = 416U;        // 行字节宽度(400->416: scale 16B->32B)
 constexpr uint32_t COMBINE_KROPE_OFFSET = 256U; // krope段行内偏移
-constexpr uint32_t COMBINE_SCALE_OFFSET = 384U; // E8M0段行内偏移
+constexpr uint32_t COMBINE_SCALE_OFFSET = 384U; // BF16 scale段行内偏移(不变)
 constexpr uint32_t COMBINE_CKV_BYTES = 256U;    // ckv FP4打包字节数(512元素)
 constexpr uint32_t COMBINE_KROPE_BYTES = 128U;  // krope BF16字节数(64元素)
-constexpr uint32_t COMBINE_SCALE_BYTES = 16U;   // E8M0字节数(16组)
+constexpr uint32_t COMBINE_SCALE_BYTES = 32U;   // BF16 scale字节数(16组x2B)
 constexpr uint32_t MXFP4_GROUP_SIZE = 32U;      // 沿head_dim量化分组
 constexpr uint32_t CKV_DIM = 512U;
 constexpr uint32_t KROPE_DIM = 64U;
 constexpr uint32_t KV_DIM = 576U;
-// UB行stride: 400B非32B对齐, DataCopyPad每行pad到416B(13x32B), 行基址保持32B对齐
+// UB行stride: 416B恰为32B对齐(13x32B), 无需pad, 行基址保持32B对齐
 constexpr uint32_t COMBINE_ROW_STRIDE = 416U;
 // NZ分形c0(BF16=16元素/32B)
 constexpr uint32_t NZ_C0 = 16U;
@@ -49,7 +51,7 @@ static constexpr CastTrait castTraitFp4ToBf16 = {RegLayout::ZERO, SatMode::UNKNO
                                                  RoundMode::UNKNOWN};
 
 // 单token行反量化VF: 输入COMBINE行(UB), 输出NZ分形BF16行(576元素=36个c0块, 连续), scaleScratch为64B临时区
-// ckv: 4个128元素chunk, 每chunk Cast FP4->BF16后乘对应32通道组scale(2的幂, 精确); krope: BF16直通
+// ckv: 4个128元素chunk, 每chunk Cast FP4->BF16后乘对应32通道组BF16 scale(带2^-8舍入); krope: BF16直通
 __simd_vf__ inline void DequantKvRowVF(__ubuf__ uint8_t* inRow, __ubuf__ bfloat16_t* outRow,
                                        __ubuf__ bfloat16_t* scaleScratch)
 {
@@ -60,26 +62,15 @@ __simd_vf__ inline void DequantKvRowVF(__ubuf__ uint8_t* inRow, __ubuf__ bfloat1
 
     MaskReg maskB16All = CreateMask<bfloat16_t, MaskPattern::ALL>();    // 128 lanes
     // UpdateMask计数须为可修改左值(先例: indexer_quant_cache_mx_fp4_base.h vfComputeScaleMXFP4)
-    uint32_t scaleCount16 = SCALE_NUM;
     uint32_t scaleCount32 = SCALE_NUM * 2U;
-    MaskReg maskScale16 = UpdateMask<uint16_t>(scaleCount16);          // 16
     MaskReg maskScale32 = UpdateMask<uint16_t>(scaleCount32);          // 32
     MaskReg maskKrope = CreateMask<bfloat16_t, MaskPattern::VL64>();   // 64
 
-    // ---- E8M0(16B) -> BF16 scale(32个, 每组复制2份供16lane广播) ----
-    // bf16位模式 = e8m0 << 7 (biased指数, 尾数0) => 2^(e8m0-127), 精确。
-    // 特殊值: e8m0=0(全零块) -> 2^-127(BF16 subnormal位模式0x0040); e8m0=0xFF(NaN/Inf块, 码字强制0) -> 0避免0xInf=NaN。
-    RegTensor<uint16_t> e8, bits, zero, ff, subn, exp0, exp1;
-    LoadAlign<uint8_t, LoadDist::DIST_UNPACK_B8>((RegTensor<uint8_t>&)e8, inRow + COMBINE_SCALE_OFFSET);
-    Duplicate(zero, static_cast<uint16_t>(0));
-    Duplicate(ff, static_cast<uint16_t>(0xFF));
-    Duplicate(subn, static_cast<uint16_t>(0x0040));
-    ShiftLefts(bits, e8, static_cast<int16_t>(7), maskScale16);
-    MaskReg mZero, mFF;
-    Compare<uint16_t, CMPMODE::EQ>(mZero, e8, zero, maskScale16);
-    Compare<uint16_t, CMPMODE::EQ>(mFF, e8, ff, maskScale16);
-    Select<uint16_t>(bits, subn, bits, mZero);
-    Select<uint16_t>(bits, zero, bits, mFF);
+    // ---- BF16 scale(32B=16个BF16) -> 每组复制2份供16lane广播(共32个) ----
+    // scale 已以 BF16 位模式内联行尾(量化侧 bf16(amax/6)), 直接加载, 无需 E8M0 指数转换。
+    // 特殊值由量化侧保证: 全零块scale=1.0、NaN/Inf块scale=0+码字0; 毒化0xFFFF=NaN 反量化自然传播。
+    RegTensor<uint16_t> bits, exp0, exp1;
+    LoadAlign<uint16_t, LoadDist::DIST_BLK>(bits, (__ubuf__ uint16_t*)(inRow + COMBINE_SCALE_OFFSET));
     Interleave(exp0, exp1, bits, bits); // exp0低32lane = [s0,s0,s1,s1,...,s15,s15]
     StoreAlign<uint16_t, StoreDist::DIST_NORM_B16>((__ubuf__ uint16_t*)scaleScratch, exp0, maskScale32);
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
@@ -105,8 +96,8 @@ __simd_vf__ inline void DequantKvRowVF(__ubuf__ uint8_t* inRow, __ubuf__ bfloat1
         krOut, kr, 1U, 1U, maskKrope);
 }
 
-// COMBINE行 GM(UINT8) -> UB 搬运: dealRowCount行, 每行400B, UB行stride 416B(pad 16B)
-// gmBaseAddr已按PA blockTable定位到子块首行; GM行连续(stride=400B)
+// COMBINE行 GM(UINT8) -> UB 搬运: dealRowCount行, 每行416B, UB行stride 416B(32B对齐,无pad)
+// gmBaseAddr已按PA blockTable定位到子块首行; GM行连续(stride=416B)
 __aicore__ inline void CopyCombineKvGmToUb(const LocalTensor<uint8_t>& ubTensor, __gm__ uint8_t* gmRowAddr,
                                            uint32_t dealRowCount)
 {
@@ -114,13 +105,13 @@ __aicore__ inline void CopyCombineKvGmToUb(const LocalTensor<uint8_t>& ubTensor,
     gmTensor.SetGlobalBuffer((__gm__ uint8_t*)gmRowAddr);
     DataCopyExtParams copyParams;
     copyParams.blockCount = static_cast<uint16_t>(dealRowCount);
-    copyParams.blockLen = COMBINE_DTILE;                       // 400B
+    copyParams.blockLen = COMBINE_DTILE;                       // 416B
     copyParams.srcStride = 0;                                  // GM行连续
-    copyParams.dstStride = (COMBINE_ROW_STRIDE - COMBINE_DTILE) / 32U; // 0(每行pad到416B后连续)
+    copyParams.dstStride = (COMBINE_ROW_STRIDE - COMBINE_DTILE) / 32U; // 0(416B对齐,行连续)
     DataCopyPadExtParams<uint8_t> padParams;
     padParams.isPad = true;
     padParams.leftPadding = 0;
-    padParams.rightPadding = (32U - (COMBINE_DTILE % 32U)) % 32U; // 16B
+    padParams.rightPadding = (32U - (COMBINE_DTILE % 32U)) % 32U; // 0(416%32==0)
     padParams.paddingValue = 0;
     DataCopyPad(ubTensor, gmTensor, copyParams, padParams);
 }

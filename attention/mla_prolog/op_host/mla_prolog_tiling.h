@@ -214,7 +214,7 @@ enum class KV_QUANT_MODE : uint8_t {
     PER_TENSOR = 1,
     PER_CHANNEL = 2,
     PER_TILE = 3,
-    PER_BLOCK_MXFP4 = 4 // C4: ckv 沿 head_dim 每 32 通道 MXFP4(E2M1+E8M0) 动态量化，COMBINE 写入，tileSize=32
+    PER_BLOCK_MXFP4 = 4 // C4: ckv 沿 head_dim 每 32 通道 MXFP4(E2M1+BF16 scale) 动态量化，COMBINE 写入，tileSize=32
 };
 
 // weightQuantMode(0-5) × kvQuantMode(0-3) → QUANT_MODE 双重哈希查找表

@@ -31,10 +31,10 @@ constexpr int64_t QFMLA_MASK_MODE_NO_MASK = 0;
 constexpr int64_t QFMLA_MASK_MODE_CAUSAL = 3;
 
 // A16C4 (quant_mode=2) COMBINE_C4 行布局常量（字节口径, k_cache 为 UINT8 字节载体）
-// 行布局: [ckv FP4 打包 256B | krope BF16 128B | E8M0 scale 16B] = 400B/token
-constexpr int64_t QFMLA_COMBINE_C4_DTILE = 400;        // 行字节宽度
+// 行布局: [ckv FP4 打包 256B | krope BF16 128B | BF16 scale 32B] = 416B/token (BF16-scale 版)
+constexpr int64_t QFMLA_COMBINE_C4_DTILE = 416;        // 行字节宽度(400->416: scale 16B->32B)
 constexpr int64_t QFMLA_COMBINE_C4_KROPE_OFFSET = 256; // krope 段行内字节偏移
-constexpr int64_t QFMLA_COMBINE_C4_SCALE_OFFSET = 384; // E8M0 scale 段行内字节偏移
+constexpr int64_t QFMLA_COMBINE_C4_SCALE_OFFSET = 384; // BF16 scale 段行内字节偏移(不变)
 constexpr int64_t QFMLA_MXFP4_BLOCK_SIZE = 32;         // 沿 head_dim 量化分组大小
 constexpr int64_t QFMLA_CKV_DIM = 512;                 // ckv latent 维度
 constexpr int64_t QFMLA_KROPE_DIM = 64;                // krope 维度

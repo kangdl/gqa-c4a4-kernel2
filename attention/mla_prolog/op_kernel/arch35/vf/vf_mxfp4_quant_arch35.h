@@ -12,12 +12,28 @@
  * \file vf_mxfp4_quant_arch35.h
  * \brief C4 (kv_cache_quant_mode=4, PER_BLOCK_MXFP4) dynamic quantization primitives for MlaPrologV3.
  *
- * The MX-FP4 quantization algorithm (shared-exponent / E8M0 scale + E2M1 packing) is ported bit-exact
- * from attention/indexer_quant_cache/op_kernel/arch35/indexer_quant_cache_mx_fp4_base.h
- * (vfComputeMaxExpMXFP4 / vfComputeScaleMXFP4 / vfComputeDataMXFP4).
- * One MX block = 32 elements -> one E8M0 scale byte; two E2M1 values are packed into one byte
+ * BF16-scale 版（替换 E8M0 共享指数）：满量程映射 scale = bf16(amax/6)，对齐框架
+ * kv_compress_epilog quant_mode=2 的 nope group32 动态量化语义（amax 归约 + 直接倒数 inv=bf16(6/amax)）。
+ * One MX block = 32 elements -> one BF16 scale (2B); two E2M1 values packed per byte
  * (low nibble = element 0, high nibble = element 1).
- * Special blocks: NaN/Inf -> e8m0=0xFF with code 0; all-zero -> e8m0=0.
+ *
+ * 量化数学（逐位契约，golden 须同序建模）：
+ *   amax    = max(|x_g|)（BF16 位模式 abs-max，非负浮点位序等价数值序）
+ *   scale   = bf16(amax * f32(1/6))（Muls f32 → CAST_RINT bf16）
+ *   inv     = bf16(f32(6) / amax)（Div f32 masked amax!=0 → CAST_RINT bf16，直接倒数）
+ *   code    = E2M1(bf16(x * inv)) RNE + 饱和 ±6
+ * 特殊块约定：
+ *   全零块   -> scale=1.0、inv=0 → 码字 ±0（保留符号）；
+ *   NaN/Inf 块 -> scale=0、inv=0，乘积 NaN lane 归零 → 码字 ±0（避免 NaN 传播）。
+ *
+ * 存储约定（只用已验证原语，dav_3510）：
+ *   逐 chunk(64元素=2组) 计算 scale/inv；scale 2 值 StoreAlign(mask16 整 32B 槽) 写 scratch 区 scale 槽
+ *   （槽距 32B，与 inv 槽同区——行内区域会被后续阶段覆盖，不可作中转），包装器标量桥接
+ *   GetValue/SetValue 紧凑到行尾 compact 32B，scatter 单次 32B 搬 GM；
+ *   inv 重复 2 份 StoreAlign(mask16) 写 scratch inv 槽（槽距 32B），pass2 DIST_E2B_B16 对齐加载广播（每值 32 lane）。
+ *   注意：LoadAlign/StoreAlign 地址须 32B 对齐且掩码须整槽（小掩码/非对齐存储落垃圾或 trap）；
+ *   UpdateMask 为 POST_UPDATE 消耗语义，计数变量须逐 chunk 重新初始化；
+ *   VF 向量 store → 标量 GetValue 跨管道可见性须 PipeBarrier<PIPE_ALL> + DataSyncBarrier<UB>。
  */
 
 #ifndef VF_MXFP4_QUANT_ARCH35_H
@@ -27,29 +43,31 @@
 
 namespace MlaProlog {
 
-// MX量化一个块的元素数量为32个，即1个scale对应32个x的元素
+// MX量化一个块的元素数量为32个，即1个BF16 scale对应32个x的元素
 constexpr int64_t MX_BLOCK_SIZE_MXFP4_PROLOG = 32LL;
-// 一个VL放多少fp32->fp4的元素个数（按fp32算的一个VL能放几个元素）
-constexpr int64_t OUT_ELE_NUM_ONE_BLK_MXFP4_PROLOG = 64LL;
-// fp16中指数部分Mask，同时也表示fp16的INF值
-constexpr uint16_t FP16_EMASK_AND_INF_VAL_MXFP4_PROLOG = 0x7c00;
-// bf16中指数部分Mask，同时也表示bf16的INF值
-constexpr uint16_t BF16_EMASK_AND_INF_VAL_MXFP4_PROLOG = 0x7f80;
-// bfloat16的nan值（与inf值不同）
-constexpr uint16_t BF16_NAN_VAL_MXFP4_PROLOG = 0x7f81;
-// bf16指数位的偏移位数
-constexpr int16_t BF16_EXP_SHR_BITS_MXFP4_PROLOG = 7;
-// 用于计算halfScale=BF16_EXP_INVSUB-sharedExp，得到的halfScale就是1/realScale，可用于量化xQuant=x*halfScale
-constexpr uint16_t BF16_EXP_INVSUB_MXFP4_PROLOG = 0x7f00;
-constexpr int64_t DIGIT_TWO_MXFP4_PROLOG = 2;
-constexpr uint16_t FP4_E2M1_BF16_MAX_EXP_PROLOG = 0x0100;
-constexpr uint16_t SPECIAL_VALUE_E2M1_PROLOG = 0x00ff;
-constexpr uint16_t NEW_MANTISSA_MXFP4_PROLOG = 0x0008;
-constexpr uint16_t FP8_E8M0_NAN_VAL_MXFP4_PROLOG = 0x00ff;
-constexpr uint16_t FP8_E8M0_SPECIAL_MIN_MXFP4_PROLOG = 0x0040;
-// 一个向量寄存器的字节数（与 indexer_quant_cache 的 VL_FP32 * sizeof(float) 一致）
-constexpr uint32_t VREG_BYTES_MXFP4_PROLOG = 64U * 4U;
+// 一个 fp4 对齐块 = 64 元素（= 32B fp4），含 2 个 group32
+constexpr uint32_t FP4_CHUNK_ELEMS_PROLOG = 64U;
+constexpr uint32_t GROUPS_PER_CHUNK_PROLOG = 2U;
+// scale/inv 槽距（bf16 元素数）：16 个 bf16 = 32B，保证 StoreAlign/LoadAlign 对齐
+constexpr uint32_t SLOT_B16_PROLOG = 16U;
+constexpr uint16_t BF16_ABS_MASK_PROLOG = 0x7FFF;   // 清 bf16 符号位（|x| 位模式）
+constexpr uint16_t BF16_EXP_MASK_PROLOG = 0x7F80;   // bf16 指数字段（全 1 = Inf/NaN）
+constexpr uint16_t BF16_MANT_MASK_PROLOG = 0x007F;  // bf16 尾数字段
+constexpr float FP4_E2M1_MAX_VAL_PROLOG = 6.0f;     // E2M1 最大可表示幅值
 constexpr uint32_t UB_BLOCK_BYTES_MXFP4_PROLOG = 32U;
+
+// bf16 -> f32（偶数 lane 展开）
+constexpr AscendC::Reg::CastTrait castTraitB162B32EvenProlog = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
+    AscendC::RoundMode::UNKNOWN};
+// f32 -> bf16（RNE，不饱和）
+constexpr AscendC::Reg::CastTrait castTraitB322B16EvenProlog = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+    AscendC::RoundMode::CAST_RINT};
+// bf16 -> E2M1（已 clamp ±6，RNE）
+constexpr AscendC::Reg::CastTrait castTraitBf16toFp4Prolog = {
+    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
+    AscendC::RoundMode::CAST_RINT};
 
 template <typename T>
 __aicore__ inline uint32_t RoundUpMxfp4Prolog(uint32_t num)
@@ -58,287 +76,214 @@ __aicore__ inline uint32_t RoundUpMxfp4Prolog(uint32_t num)
     return ((num + elemNum - 1U) / elemNum) * elemNum;
 }
 
-// COMBINE 行内 E8M0 scale 的写入偏移：vfComputeScaleMXFP4Prolog 的 DIST_PACK_B16 存储要求
-// 目的地址 64B 对齐（同 indexer_quant_cache 的 ScaleRowAlignMxFp4 约定），故从 payload 末尾向上取整到 64B。
+// COMBINE 行内 scaleTemp 基址偏移：紧跟 ckv FP4 payload（ckvBytes）。
+// scaleTemp 每 chunk 一个 32B 槽（前 4B 为 2 个 BF16 scale），scatter 侧按 4B 小块搬到 GM scale 段。
 // 量化与 scatter 两侧必须用同一公式（同一行基址）计算，保证读到同一位置。
 __aicore__ inline uint32_t Mxfp4PrologScaleOffset(uint64_t rowBaseAddr, uint32_t ckvBytes)
 {
-    return static_cast<uint32_t>(((rowBaseAddr + ckvBytes + 63U) & ~static_cast<uint64_t>(63U)) - rowBaseAddr);
+    (void)rowBaseAddr;
+    return ckvBytes;
 }
 
-template <typename T, typename U>
-__simd_callee__ inline void FP16ConvertMXFP4Prolog(AscendC::Reg::RegTensor<half>& output,
-                                                   AscendC::Reg::RegTensor<half>& input, AscendC::Reg::MaskReg& mask)
+// 每 chunk(64元素)：abs-max → scale/inv；scale 2 值写 scaleTemp 槽，inv 重复 2 份写 scratch 槽
+template <typename TX>
+__simd_callee__ inline void Mxfp4PrologScaleToScratch(__ubuf__ TX* scaleSlotAddr, __ubuf__ TX* invSlotAddr,
+                                                     AscendC::Reg::RegTensor<uint16_t>& amaxBits,
+                                                     AscendC::Reg::RegTensor<float>& six,
+                                                     AscendC::Reg::RegTensor<float>& oneF32,
+                                                     AscendC::Reg::RegTensor<float>& zeroF32,
+                                                     AscendC::Reg::RegTensor<float>& infF32,
+                                                     AscendC::Reg::MaskReg maskK)
 {
-    {
-        AscendC::Reg::RegTensor<uint16_t> specialValueTensor;
-        AscendC::Reg::RegTensor<uint16_t> newMantissa;
-        AscendC::Reg::RegTensor<uint16_t> andResult;
-        AscendC::Reg::RegTensor<uint16_t> newValue;
-        AscendC::Reg::MaskReg specialMask;
-        AscendC::Reg::MaskReg nonzeroMask;
-        uint16_t specialValue = SPECIAL_VALUE_E2M1_PROLOG;
-        AscendC::Reg::Duplicate(specialValueTensor, specialValue);
-        AscendC::Reg::Duplicate(newMantissa, NEW_MANTISSA_MXFP4_PROLOG);
-        AscendC::Reg::And(andResult, (AscendC::Reg::RegTensor<uint16_t>&)input, specialValueTensor, mask);
-        AscendC::Reg::Compares<uint16_t, CMPMODE::GT>(nonzeroMask, andResult, 0, mask);
-        AscendC::Reg::Compares<uint16_t, CMPMODE::LT>(specialMask, andResult, NEW_MANTISSA_MXFP4_PROLOG, mask);
-        AscendC::Reg::And(specialMask, specialMask, nonzeroMask, mask);
-        AscendC::Reg::Or(newValue, (AscendC::Reg::RegTensor<uint16_t>&)input, newMantissa, mask);
-        AscendC::Reg::Select<uint16_t>((AscendC::Reg::RegTensor<uint16_t>&)output, newValue,
-                                       (AscendC::Reg::RegTensor<uint16_t>&)input, specialMask);
-    }
+    static constexpr AscendC::Reg::DivSpecificMode divMode = {AscendC::Reg::MaskMergeMode::ZEROING, false};
+    // 32B 对齐整槽存储（mask16）：小掩码/非对齐 StoreAlign 不可靠（落垃圾或 trap）
+    uint32_t s16 = SLOT_B16_PROLOG;
+    AscendC::Reg::MaskReg mask16 = AscendC::Reg::UpdateMask<TX>(s16);
+    AscendC::Reg::RegTensor<uint16_t> amaxSpread;
+    AscendC::Reg::RegTensor<uint16_t> dummy;
+    AscendC::Reg::RegTensor<float> amaxF32;
+    AscendC::Reg::RegTensor<float> scaleF32;
+    AscendC::Reg::RegTensor<float> invScaleF32;
+    AscendC::Reg::RegTensor<TX> scaleBf16;
+    AscendC::Reg::RegTensor<TX> invScaleBf16;
+    AscendC::Reg::RegTensor<TX> scaleConsec;
+    AscendC::Reg::RegTensor<TX> invConsec;
+    AscendC::Reg::RegTensor<TX> invDup;
+    AscendC::Reg::RegTensor<TX> invDupHi;
+
+    AscendC::Reg::Interleave(amaxSpread, dummy, amaxBits, amaxBits);
+    AscendC::Reg::Cast<float, TX, castTraitB162B32EvenProlog>(amaxF32, (AscendC::Reg::RegTensor<TX>&)amaxSpread, maskK);
+    AscendC::Reg::Muls(scaleF32, amaxF32, static_cast<float>(1.0f / FP4_E2M1_MAX_VAL_PROLOG), maskK);
+    // 有限性：amax < +inf（NaN 无序比较 false，Inf false）→ NaN/Inf 块 scale=0
+    AscendC::Reg::MaskReg finiteMask;
+    AscendC::Reg::Compare<float, AscendC::CMPMODE::LT>(finiteMask, amaxF32, infF32, maskK);
+    AscendC::Reg::Select(scaleF32, scaleF32, zeroF32, finiteMask);
+    // 全零块 scale=1.0
+    AscendC::Reg::MaskReg zeroMask;
+    AscendC::Reg::Compares<float, AscendC::CMPMODE::EQ>(zeroMask, amaxF32, 0.0f, maskK);
+    AscendC::Reg::Select(scaleF32, oneF32, scaleF32, zeroMask);
+    AscendC::Reg::MaskReg cmpNZ;
+    AscendC::Reg::Compares<float, AscendC::CMPMODE::NE>(cmpNZ, amaxF32, 0.0f, maskK);
+    AscendC::Reg::Div<float, &divMode>(invScaleF32, six, amaxF32, cmpNZ);
+    // NaN/Inf 块 inv=0（配合乘积 NaN lane 归零 → 码字 ±0）
+    AscendC::Reg::Select(invScaleF32, invScaleF32, zeroF32, finiteMask);
+
+    AscendC::Reg::Cast<TX, float, castTraitB322B16EvenProlog>(scaleBf16, scaleF32, maskK);
+    AscendC::Reg::DeInterleave(scaleConsec, (AscendC::Reg::RegTensor<TX>&)dummy, scaleBf16, scaleBf16);
+    AscendC::Reg::StoreAlign<TX, AscendC::Reg::StoreDist::DIST_NORM_B16>(scaleSlotAddr, scaleConsec, mask16);
+
+    AscendC::Reg::Cast<TX, float, castTraitB322B16EvenProlog>(invScaleBf16, invScaleF32, maskK);
+    AscendC::Reg::DeInterleave(invConsec, (AscendC::Reg::RegTensor<TX>&)dummy, invScaleBf16, invScaleBf16);
+    // group32：每个 inv 连续重复 2 次 → E2B 广播后每值覆盖 32 lane
+    AscendC::Reg::Interleave(invDup, invDupHi, invConsec, invConsec);
+    AscendC::Reg::StoreAlign<TX, AscendC::Reg::StoreDist::DIST_NORM_B16>(invSlotAddr, invDup, mask16);
 }
 
-// 计算每个 MX 块(32元素)的最大指数, 输出到 maxExpAddr
-template <typename T, typename U>
-__simd_vf__ inline void vfComputeMaxExpMXFP4Prolog(__ubuf__ T* srcAddr, __ubuf__ uint16_t* maxExpAddr,
-                                                   uint32_t totalCountInUB, uint16_t loopNum, uint32_t vlForB16,
-                                                   uint32_t numUbBlocksPerVReg)
+template <typename TX>
+__simd_vf__ inline void vfQuantBf16ScaleMxfp4Prolog(__ubuf__ TX* xAddr, __ubuf__ int8_t* cacheAddr,
+                                                    __ubuf__ TX* scaleTempAddr, __ubuf__ TX* scratchAddr, uint32_t row,
+                                                    uint32_t col, uint32_t xRowAlign, uint32_t cacheRowAlign,
+                                                    uint32_t scaleRowB16, uint32_t scratchRowB16)
 {
     {
-        AscendC::Reg::RegTensor<T> vdExp0;
-        AscendC::Reg::RegTensor<T> vdExp1;
-        AscendC::Reg::RegTensor<bfloat16_t> vdExp0BF16;
-        AscendC::Reg::RegTensor<bfloat16_t> vdExp1BF16;
-        AscendC::Reg::RegTensor<uint16_t> vdExpExtract0;
-        AscendC::Reg::RegTensor<uint16_t> vdExpExtract1;
-        AscendC::Reg::RegTensor<uint16_t> vdExpSelect0;
-        AscendC::Reg::RegTensor<uint16_t> vdExpSelect1;
-        AscendC::Reg::RegTensor<uint16_t> expMaskBF16;
-        AscendC::Reg::Duplicate(expMaskBF16, BF16_EMASK_AND_INF_VAL_MXFP4_PROLOG);
-        AscendC::Reg::RegTensor<uint16_t> invalidmaskfp16;
-        AscendC::Reg::Duplicate(invalidmaskfp16, FP16_EMASK_AND_INF_VAL_MXFP4_PROLOG);
-        AscendC::Reg::RegTensor<uint16_t> vdMaxExp;
-        AscendC::Reg::MaskReg scaleMask1;
-        AscendC::Reg::MaskReg scaleMask2;
-        AscendC::Reg::MaskReg invalidDataMask0;
-        AscendC::Reg::MaskReg invalidDataMask1;
-        AscendC::Reg::UnalignRegForStore u1;
-        static constexpr AscendC::Reg::CastTrait castTraitHalf2Bf16 = {
-            AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
-            RoundMode::CAST_TRUNC};
-        for (uint16_t i = 0; i < loopNum; i++) {
-            scaleMask1 = AscendC::Reg::UpdateMask<T>(totalCountInUB);
-            scaleMask2 = AscendC::Reg::UpdateMask<T>(totalCountInUB);
-            AscendC::Reg::LoadAlign<T, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_DINTLV_B16>(vdExp0, vdExp1, srcAddr,
-                                                                             vlForB16 * DIGIT_TWO_MXFP4_PROLOG);
+        const uint32_t numChunks = col / FP4_CHUNK_ELEMS_PROLOG;
+        const uint32_t invRowB16 = numChunks * SLOT_B16_PROLOG;
+        AscendC::Reg::RegTensor<float> six;
+        AscendC::Reg::RegTensor<float> oneF32;
+        AscendC::Reg::RegTensor<float> zeroF32;
+        AscendC::Reg::RegTensor<float> infF32;
+        AscendC::Reg::RegTensor<TX> xChunk;
+        AscendC::Reg::RegTensor<uint16_t> absBits;
+        AscendC::Reg::RegTensor<uint16_t> deEven;
+        AscendC::Reg::RegTensor<uint16_t> deOdd;
+        AscendC::Reg::RegTensor<uint16_t> pairMax;
+        AscendC::Reg::RegTensor<uint16_t> amaxBits;
+        AscendC::Reg::RegTensor<uint16_t> absMaskReg;
+        AscendC::Reg::RegTensor<uint16_t> expMaskReg;
+        AscendC::Reg::RegTensor<uint16_t> mantMaskReg;
+        AscendC::Reg::RegTensor<uint16_t> zeroU16;
+        AscendC::Reg::RegTensor<uint16_t> expBits;
+        AscendC::Reg::RegTensor<uint16_t> mantBits;
+        AscendC::Reg::RegTensor<TX> invBroadcast;
+        AscendC::Reg::RegTensor<TX> xqChunk;
+        AscendC::Reg::RegTensor<TX> fp4MaxBf16;
+        AscendC::Reg::RegTensor<TX> fp4MinBf16;
+        AscendC::Reg::RegTensor<fp4x2_e2m1_t> fp4Out;
+        AscendC::Reg::MaskReg pregFullF32 = AscendC::Reg::CreateMask<float>();
+        AscendC::Reg::MaskReg pregFullB16 = AscendC::Reg::CreateMask<TX>();
+        AscendC::Reg::MaskReg expOnesMask;
+        AscendC::Reg::MaskReg mantNZMask;
+        AscendC::Reg::MaskReg nanLaneMask;
 
-            if constexpr (AscendC::IsSameType<T, half>::value) {
-                AscendC::Reg::And(vdExpSelect0, (AscendC::Reg::RegTensor<uint16_t>&)vdExp0, invalidmaskfp16,
-                                  scaleMask1);
-                AscendC::Reg::And(vdExpSelect1, (AscendC::Reg::RegTensor<uint16_t>&)vdExp1, invalidmaskfp16,
-                                  scaleMask1);
-                AscendC::Reg::Compare<uint16_t, CMPMODE::NE>(invalidDataMask0, vdExpSelect0, invalidmaskfp16,
-                                                             scaleMask1);
-                AscendC::Reg::Compare<uint16_t, CMPMODE::NE>(invalidDataMask1, vdExpSelect1, invalidmaskfp16,
-                                                             scaleMask1);
-                AscendC::Reg::Cast<bfloat16_t, T, castTraitHalf2Bf16>(vdExp0BF16, vdExp0, scaleMask1);
-                AscendC::Reg::Cast<bfloat16_t, T, castTraitHalf2Bf16>(vdExp1BF16, vdExp1, scaleMask1);
-                AscendC::Reg::And(vdExpExtract0, (AscendC::Reg::RegTensor<uint16_t>&)vdExp0BF16, expMaskBF16,
-                                  scaleMask1);
-                AscendC::Reg::And(vdExpExtract1, (AscendC::Reg::RegTensor<uint16_t>&)vdExp1BF16, expMaskBF16,
-                                  scaleMask1);
-                AscendC::Reg::Select<uint16_t>(vdExpExtract0, vdExpExtract0, expMaskBF16, invalidDataMask0);
-                AscendC::Reg::Select<uint16_t>(vdExpExtract1, vdExpExtract1, expMaskBF16, invalidDataMask1);
-            } else {
-                AscendC::Reg::And(vdExpExtract0, (AscendC::Reg::RegTensor<uint16_t>&)vdExp0, expMaskBF16, scaleMask1);
-                AscendC::Reg::And(vdExpExtract1, (AscendC::Reg::RegTensor<uint16_t>&)vdExp1, expMaskBF16, scaleMask1);
+        AscendC::Reg::Duplicate(six, FP4_E2M1_MAX_VAL_PROLOG, pregFullF32);
+        AscendC::Reg::Duplicate(oneF32, 1.0f, pregFullF32);
+        AscendC::Reg::Duplicate(zeroF32, 0.0f, pregFullF32);
+        AscendC::Reg::Duplicate(infF32, __builtin_inff(), pregFullF32);
+        AscendC::Reg::Duplicate(fp4MaxBf16, static_cast<TX>(FP4_E2M1_MAX_VAL_PROLOG), pregFullB16);
+        AscendC::Reg::Duplicate(fp4MinBf16, static_cast<TX>(-FP4_E2M1_MAX_VAL_PROLOG), pregFullB16);
+        AscendC::Reg::Duplicate(absMaskReg, BF16_ABS_MASK_PROLOG, pregFullB16);
+        AscendC::Reg::Duplicate(expMaskReg, BF16_EXP_MASK_PROLOG, pregFullB16);
+        AscendC::Reg::Duplicate(mantMaskReg, BF16_MANT_MASK_PROLOG, pregFullB16);
+        AscendC::Reg::Duplicate(zeroU16, static_cast<uint16_t>(0), pregFullB16);
+
+        // UpdateMask 为 POST_UPDATE 消耗语义：计数变量必须逐 chunk 重新初始化
+        for (uint32_t r = 0; r < row; r++) {
+            __ubuf__ TX* rowXAddr = xAddr + r * xRowAlign;
+            __ubuf__ int8_t* rowCacheAddr = cacheAddr + r * cacheRowAlign;
+            __ubuf__ TX* rowScaleTempAddr = scaleTempAddr + r * scaleRowB16;
+            __ubuf__ TX* rowScratchAddr = scratchAddr + r * scratchRowB16;
+
+            // ---- pass1: 逐 chunk abs-max → scale/inv 写各自 32B 对齐槽 ----
+            for (uint32_t c = 0; c < numChunks; c++) {
+                uint32_t s64 = FP4_CHUNK_ELEMS_PROLOG;
+                uint32_t s32 = FP4_CHUNK_ELEMS_PROLOG / 2U;
+                uint32_t s2 = GROUPS_PER_CHUNK_PROLOG;
+                AscendC::Reg::MaskReg mask64 = AscendC::Reg::UpdateMask<TX>(s64);
+                AscendC::Reg::MaskReg mask32 = AscendC::Reg::UpdateMask<TX>(s32);
+                AscendC::Reg::MaskReg maskK = AscendC::Reg::UpdateMask<float>(s2);
+                AscendC::Reg::LoadAlign(xChunk, rowXAddr + c * FP4_CHUNK_ELEMS_PROLOG);
+                AscendC::Reg::And(absBits, (AscendC::Reg::RegTensor<uint16_t>&)xChunk, absMaskReg, mask64);
+                AscendC::Reg::DeInterleave(deEven, deOdd, absBits, absBits);
+                AscendC::Reg::Max(pairMax, deEven, deOdd, mask32);
+                AscendC::Reg::ReduceDataBlock<AscendC::Reg::ReduceType::MAX, uint16_t>(amaxBits, pairMax, mask32);
+                Mxfp4PrologScaleToScratch<TX>(rowScaleTempAddr + c * SLOT_B16_PROLOG,
+                                              rowScratchAddr + c * SLOT_B16_PROLOG, amaxBits, six, oneF32,
+                                              zeroF32, infF32, maskK);
             }
+            AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
 
-            AscendC::Reg::Max(vdMaxExp, vdExpExtract0, vdExpExtract1, scaleMask1);
-            AscendC::Reg::ReduceDataBlock<AscendC::Reg::ReduceType::MAX>(vdMaxExp, vdMaxExp, scaleMask1);
-
-            AscendC::Reg::StoreUnAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(maxExpAddr, vdMaxExp, u1,
-                                                                                              numUbBlocksPerVReg);
-        }
-        AscendC::Reg::StoreUnAlignPost(maxExpAddr, u1, 0);
-    }
-    return;
-}
-
-template <typename T, typename U>
-__simd_vf__ inline void vfComputeScaleMXFP4Prolog(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint16_t* mxScaleLocalAddr,
-                                                  __ubuf__ uint16_t* halfScaleLocalAddr, uint32_t validScaleInUB,
-                                                  uint32_t packScaleInUB, uint16_t loopNumScale, uint16_t f4Emax,
-                                                  uint32_t vlForB16)
-{
-    {
-        AscendC::Reg::RegTensor<uint16_t> expMask;
-        AscendC::Reg::Duplicate(expMask, BF16_EMASK_AND_INF_VAL_MXFP4_PROLOG);
-        AscendC::Reg::RegTensor<uint16_t> vdMaxExp;
-
-        AscendC::Reg::MaskReg cmpResult;
-        AscendC::Reg::MaskReg zeroMask;
-        AscendC::Reg::MaskReg preMaskScale;
-        AscendC::Reg::MaskReg packMaskScale;
-        AscendC::Reg::RegTensor<uint16_t> maxExpValue;
-        AscendC::Reg::Duplicate(maxExpValue, f4Emax);
-        AscendC::Reg::RegTensor<uint16_t> sharedExp;
-        AscendC::Reg::RegTensor<uint16_t> scaleValue;
-        AscendC::Reg::RegTensor<uint16_t> scaleBias;
-        AscendC::Reg::Duplicate(scaleBias, BF16_EXP_INVSUB_MXFP4_PROLOG);
-        AscendC::Reg::RegTensor<uint16_t> halfScale;
-        AscendC::Reg::RegTensor<uint16_t> fp8NanRegTensor;
-        AscendC::Reg::Duplicate(fp8NanRegTensor, FP8_E8M0_NAN_VAL_MXFP4_PROLOG);
-        AscendC::Reg::RegTensor<uint16_t> zeroRegTensor;
-        AscendC::Reg::Duplicate(zeroRegTensor, 0);
-        AscendC::Reg::RegTensor<uint16_t> nanRegTensor;
-        AscendC::Reg::Duplicate(nanRegTensor, BF16_NAN_VAL_MXFP4_PROLOG);
-        AscendC::Reg::MaskReg invalidDataMask;
-        AscendC::Reg::MaskReg specialDataMask;
-        AscendC::Reg::RegTensor<uint16_t> specialExpRegTensor;
-        AscendC::Reg::Duplicate(specialExpRegTensor, FP8_E8M0_SPECIAL_MIN_MXFP4_PROLOG);
-        for (uint16_t i = 0; i < loopNumScale; i++) {
-            preMaskScale = AscendC::Reg::UpdateMask<uint16_t>(validScaleInUB);
-            packMaskScale = AscendC::Reg::UpdateMask<uint16_t>(packScaleInUB);
-            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(vdMaxExp, maxExpAddr,
-                                                                                           vlForB16);
-            AscendC::Reg::Compare<uint16_t, CMPMODE::NE>(cmpResult, vdMaxExp, expMask, preMaskScale); // INF/NAN
-            AscendC::Reg::Compare<uint16_t, CMPMODE::NE>(zeroMask, vdMaxExp, zeroRegTensor, preMaskScale);
-            AscendC::Reg::Compare<uint16_t, CMPMODE::LE>(invalidDataMask, vdMaxExp, maxExpValue, preMaskScale);
-
-            AscendC::Reg::Select<uint16_t>(vdMaxExp, maxExpValue, vdMaxExp, invalidDataMask);
-
-            AscendC::Reg::Sub(sharedExp, vdMaxExp, maxExpValue, preMaskScale);
-            AscendC::Reg::ShiftRights(scaleValue, sharedExp, BF16_EXP_SHR_BITS_MXFP4_PROLOG, preMaskScale);
-
-            AscendC::Reg::Select<uint16_t>(scaleValue, scaleValue, fp8NanRegTensor, cmpResult);
-            AscendC::Reg::Select<uint16_t>(scaleValue, scaleValue, zeroRegTensor, zeroMask);
-
-            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK_B16>(
-                mxScaleLocalAddr, scaleValue, vlForB16 / DIGIT_TWO_MXFP4_PROLOG, packMaskScale);
-
-            AscendC::Reg::Compare<uint16_t, CMPMODE::EQ>(specialDataMask, sharedExp, scaleBias, preMaskScale);
-            AscendC::Reg::Sub(halfScale, scaleBias, sharedExp, preMaskScale);
-            AscendC::Reg::Select<uint16_t>(halfScale, halfScale, nanRegTensor, cmpResult);
-            AscendC::Reg::Select<uint16_t>(halfScale, halfScale, zeroRegTensor, zeroMask);
-            AscendC::Reg::Select<uint16_t>(halfScale, specialExpRegTensor, halfScale, specialDataMask);
-
-            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
-                halfScaleLocalAddr, halfScale, vlForB16, preMaskScale);
-        }
-    }
-}
-
-// 用 halfScale 量化 x 并将 fp4 打包(2个/字节)写到 outLocalAddr
-template <typename T, typename U>
-__simd_vf__ inline void vfComputeDataMXFP4Prolog(__ubuf__ T* srcAddr, __ubuf__ uint16_t* halfScaleLocalAddr,
-                                                 __ubuf__ int8_t* outLocalAddr, uint32_t totalCountInUB,
-                                                 uint16_t loopNum, uint32_t vlForB16, uint32_t numUbBlocksPerVReg)
-{
-    {
-        AscendC::Reg::MaskReg dataMask1;
-        AscendC::Reg::RegTensor<uint16_t> halfScaleForMul;
-        AscendC::Reg::RegTensor<T> vdExp0;
-        AscendC::Reg::RegTensor<T> vdExp1;
-
-        AscendC::Reg::RegTensor<bfloat16_t> vdExp0BF16;
-        AscendC::Reg::RegTensor<bfloat16_t> vdExp1BF16;
-
-        AscendC::Reg::RegTensor<U> vdExp0FP4;
-        AscendC::Reg::RegTensor<U> vdExp1FP4;
-
-        static constexpr AscendC::Reg::CastTrait castTrait = {
-            AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
-            AscendC::RoundMode::CAST_RINT};
-        static constexpr AscendC::Reg::CastTrait castTraitHalf2Bf16 = {
-            AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
-            RoundMode::CAST_TRUNC};
-        for (uint16_t i = 0; i < loopNum; i++) {
-            dataMask1 = AscendC::Reg::UpdateMask<T>(totalCountInUB);
-            AscendC::Reg::LoadAlign<T, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_DINTLV_B16>(vdExp0, vdExp1, srcAddr,
-                                                                             vlForB16 * DIGIT_TWO_MXFP4_PROLOG);
-            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_E2B_B16>(halfScaleForMul, halfScaleLocalAddr,
-                                                                          numUbBlocksPerVReg);
-
-            if constexpr (AscendC::IsSameType<T, half>::value) {
-                FP16ConvertMXFP4Prolog<T, U>(vdExp0, vdExp0, dataMask1);
-                FP16ConvertMXFP4Prolog<T, U>(vdExp1, vdExp1, dataMask1);
-                AscendC::Reg::Cast<bfloat16_t, T, castTraitHalf2Bf16>(vdExp0BF16, vdExp0, dataMask1);
-                AscendC::Reg::Cast<bfloat16_t, T, castTraitHalf2Bf16>(vdExp1BF16, vdExp1, dataMask1);
-                AscendC::Reg::Mul(vdExp0BF16, vdExp0BF16, (AscendC::Reg::RegTensor<bfloat16_t>&)halfScaleForMul,
-                                  dataMask1);
-                AscendC::Reg::Mul(vdExp1BF16, vdExp1BF16, (AscendC::Reg::RegTensor<bfloat16_t>&)halfScaleForMul,
-                                  dataMask1);
-                AscendC::Reg::Interleave(vdExp0BF16, vdExp1BF16, vdExp0BF16, vdExp1BF16);
-                AscendC::Reg::Cast<U, bfloat16_t, castTrait>(vdExp0FP4, vdExp0BF16, dataMask1);
-                AscendC::Reg::Cast<U, bfloat16_t, castTrait>(vdExp1FP4, vdExp1BF16, dataMask1);
-            } else {
-                AscendC::Reg::Mul(vdExp0, vdExp0, (AscendC::Reg::RegTensor<T>&)halfScaleForMul, dataMask1);
-                AscendC::Reg::Mul(vdExp1, vdExp1, (AscendC::Reg::RegTensor<T>&)halfScaleForMul, dataMask1);
-                AscendC::Reg::Interleave(vdExp0, vdExp1, vdExp0, vdExp1);
-                AscendC::Reg::Cast<U, T, castTrait>(vdExp0FP4, vdExp0, dataMask1);
-                AscendC::Reg::Cast<U, T, castTrait>(vdExp1FP4, vdExp1, dataMask1);
+            // ---- pass2: 逐 chunk E2B 广播 inv（对齐槽）→ 乘 x → NaN lane 归零 → clamp → cast fp4 ----
+            for (uint32_t c = 0; c < numChunks; c++) {
+                uint32_t s64 = FP4_CHUNK_ELEMS_PROLOG;
+                AscendC::Reg::MaskReg mask64 = AscendC::Reg::UpdateMask<TX>(s64);
+                AscendC::Reg::LoadAlign(xChunk, rowXAddr + c * FP4_CHUNK_ELEMS_PROLOG);
+                AscendC::Reg::LoadAlign<TX, AscendC::Reg::LoadDist::DIST_E2B_B16>(
+                    invBroadcast, rowScratchAddr + c * SLOT_B16_PROLOG);
+                AscendC::Reg::Mul(xqChunk, xChunk, invBroadcast, mask64);
+                // 乘积 NaN lane 归零（denormal 块 0×Inf、NaN/Inf 块残余）：指数全 1 且尾数非 0
+                AscendC::Reg::And(expBits, (AscendC::Reg::RegTensor<uint16_t>&)xqChunk, expMaskReg, mask64);
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::EQ>(expOnesMask, expBits, expMaskReg, mask64);
+                AscendC::Reg::And(mantBits, (AscendC::Reg::RegTensor<uint16_t>&)xqChunk, mantMaskReg, mask64);
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(mantNZMask, mantBits, zeroU16, mask64);
+                AscendC::Reg::And(nanLaneMask, expOnesMask, mantNZMask, mask64);
+                AscendC::Reg::Select<uint16_t>((AscendC::Reg::RegTensor<uint16_t>&)xqChunk, zeroU16,
+                                               (AscendC::Reg::RegTensor<uint16_t>&)xqChunk, nanLaneMask);
+                AscendC::Reg::Min(xqChunk, xqChunk, fp4MaxBf16, mask64);
+                AscendC::Reg::Max(xqChunk, xqChunk, fp4MinBf16, mask64);
+                AscendC::Reg::Cast<fp4x2_e2m1_t, TX, castTraitBf16toFp4Prolog>(fp4Out, xqChunk, mask64);
+                AscendC::Reg::StoreAlign<int8_t, AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                    rowCacheAddr + c * (FP4_CHUNK_ELEMS_PROLOG / 2U), (AscendC::Reg::RegTensor<int8_t>&)fp4Out, mask64);
             }
-
-            AscendC::Reg::StoreAlign<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK4_B32>(
-                outLocalAddr, (AscendC::Reg::RegTensor<int8_t>&)vdExp0FP4, OUT_ELE_NUM_ONE_BLK_MXFP4_PROLOG, dataMask1);
-            AscendC::Reg::StoreAlign<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                     AscendC::Reg::StoreDist::DIST_PACK4_B32>(
-                outLocalAddr, (AscendC::Reg::RegTensor<int8_t>&)vdExp1FP4, OUT_ELE_NUM_ONE_BLK_MXFP4_PROLOG, dataMask1);
         }
     }
 }
 
 /**
- * @brief QuantPerBlockMxfp4Vf 对 row 行 BF16 输入做 per-block32 MXFP4 动态量化（E2M1 + E8M0）。
- *        与 indexer_quant_cache 的 VFProcessDynamicMxFp4Quant 逐位同语义，仅输出行布局适配
- *        prolog COMBINE 行内合并：scale 每行紧密排列（scaleCol 字节/行），不做 64B 行对齐。
- * @param outLocal   FP4 打包码字输出 [row, col/2] 字节，行跨步 RoundUp<int8_t>(col/2)
- * @param scaleLocal E8M0 scale 输出 [row, col/32] 字节，行跨步 col/32；
- *                   基址须 64B 对齐（DIST_PACK_B16 要求，调用方用 Mxfp4PrologScaleOffset 保证）
+ * @brief QuantPerBlockMxfp4Vf 对 row 行 BF16 输入做 per-block32 动态量化（E2M1 + BF16 scale）。
+ * @param outLocal   FP4 打包码字输出 [row, col/2] 字节；行内后续布局：
+ *                   [scaleTemp 每 chunk 32B 槽 | compact BF16 scale 32B]（scatter 读 compact 段）
+ * @param scaleLocal scaleTemp 基址 = outLocal + Mxfp4PrologScaleOffset(...)；
+ *                   每 chunk 一个 32B 槽（前 4B = 2 个 BF16 scale）
  * @param xLocal     BF16 输入 [row, col]，行跨步 RoundUp<TX>(col)
- * @param tmpLocal   临时 buffer，所需空间 >= 2 * RoundUp<uint16_t>(col/32) * sizeof(uint16_t)
+ * @param tmpLocal   inv 广播 scratch：每 chunk 一个 32B 槽，行跨步 (col/64)*16 个 bf16
  * @param row        待处理行数（prolog ckv 路径恒为 1）
- * @param col        待处理列数（col 为 32 的整数倍）
+ * @param col        待处理列数（col 为 64 的整数倍）
  */
 template <typename TX>
 __aicore__ inline void QuantPerBlockMxfp4Vf(const LocalTensor<uint8_t>& outLocal,
                                             const LocalTensor<uint8_t>& scaleLocal, const LocalTensor<TX>& xLocal,
                                             const LocalTensor<uint8_t>& tmpLocal, uint32_t row, uint32_t col)
 {
-    constexpr uint32_t vRegSize = VREG_BYTES_MXFP4_PROLOG;
-    const uint32_t vlForB16 = vRegSize / static_cast<uint32_t>(sizeof(TX));
-    const uint32_t numUbBlocksPerVReg = vRegSize / UB_BLOCK_BYTES_MXFP4_PROLOG;
-
-    const uint32_t scaleCol = (col + MX_BLOCK_SIZE_MXFP4_PROLOG - 1U) / MX_BLOCK_SIZE_MXFP4_PROLOG;
     const uint32_t xRowAlign = RoundUpMxfp4Prolog<TX>(col);
     const uint32_t cacheRowAlign = RoundUpMxfp4Prolog<int8_t>((col + 1U) / 2U);
-    const uint32_t scaleColPack = (scaleCol + 1U) & ~1U;
-    const uint32_t scaleRowBytes = scaleCol; // COMBINE: E8M0 每行紧密排列
-
-    uint16_t loopNumX = static_cast<uint16_t>((col + vlForB16 * DIGIT_TWO_MXFP4_PROLOG - 1U) /
-                                              (vlForB16 * DIGIT_TWO_MXFP4_PROLOG));
-    uint16_t loopNumScale = static_cast<uint16_t>((scaleColPack + vlForB16 - 1U) / vlForB16);
-
-    LocalTensor<uint16_t> maxExpLocal = tmpLocal.ReinterpretCast<uint16_t>();
-    LocalTensor<uint16_t> halfScaleLocal =
-        maxExpLocal[RoundUpMxfp4Prolog<uint16_t>(scaleCol)].template ReinterpretCast<uint16_t>();
+    const uint32_t invRowB16 = (col / FP4_CHUNK_ELEMS_PROLOG) * SLOT_B16_PROLOG;
+    const uint32_t scratchRowB16 = invRowB16 * 2U; // inv 槽 + scale 槽（各每 chunk 32B）
+    const uint32_t scaleRowB16 = scratchRowB16;         // scale 槽区行跨步
 
     auto xAddr = reinterpret_cast<__ubuf__ TX*>(xLocal.GetPhyAddr());
     auto cacheAddr = reinterpret_cast<__ubuf__ int8_t*>(outLocal.GetPhyAddr());
-    auto scaleByteAddr = reinterpret_cast<__ubuf__ uint8_t*>(scaleLocal.GetPhyAddr());
-    auto maxExpAddr = reinterpret_cast<__ubuf__ uint16_t*>(maxExpLocal.GetPhyAddr());
-    auto halfScaleAddr = reinterpret_cast<__ubuf__ uint16_t*>(halfScaleLocal.GetPhyAddr());
+    auto scratchAddr = reinterpret_cast<__ubuf__ TX*>(tmpLocal.GetPhyAddr());
+    auto scaleTempAddr = scratchAddr + invRowB16; // scale 槽紧随 inv 槽（scratch 区，已验证可写）
 
+    vfQuantBf16ScaleMxfp4Prolog<TX>(xAddr, cacheAddr, scaleTempAddr, scratchAddr, row, col, xRowAlign, cacheRowAlign,
+                                   scaleRowB16, scratchRowB16);
+    PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::UB>();
+    // 标量桥接：scratch scale 槽（32B 间距）→ 行尾 compact 32B（16 个 BF16 紧密），供单次 32B scatter
+    LocalTensor<uint16_t> scaleTempU16 = tmpLocal.ReinterpretCast<uint16_t>();
+    const uint32_t compactOff = static_cast<uint32_t>(scaleLocal.GetPhyAddr() - outLocal.GetPhyAddr());
+    LocalTensor<uint16_t> compact = outLocal[compactOff].template ReinterpretCast<uint16_t>();
+    const uint32_t numChunks = col / FP4_CHUNK_ELEMS_PROLOG;
     for (uint32_t r = 0; r < row; r++) {
-        __ubuf__ TX* rowXAddr = xAddr + r * xRowAlign;
-        __ubuf__ int8_t* rowCacheAddr = cacheAddr + r * cacheRowAlign;
-        __ubuf__ uint16_t* rowScaleAddr = reinterpret_cast<__ubuf__ uint16_t*>(scaleByteAddr + r * scaleRowBytes);
-
-        vfComputeMaxExpMXFP4Prolog<TX, fp4x2_e2m1_t>(rowXAddr, maxExpAddr, col, loopNumX, vlForB16,
-                                                     numUbBlocksPerVReg);
-        vfComputeScaleMXFP4Prolog<TX, fp4x2_e2m1_t>(maxExpAddr, rowScaleAddr, halfScaleAddr, scaleCol, scaleColPack,
-                                                    loopNumScale, FP4_E2M1_BF16_MAX_EXP_PROLOG, vlForB16);
-        vfComputeDataMXFP4Prolog<TX, fp4x2_e2m1_t>(rowXAddr, halfScaleAddr, rowCacheAddr, col, loopNumX, vlForB16,
-                                                   numUbBlocksPerVReg);
+        for (uint32_t c = 0; c < numChunks; c++) {
+            uint32_t slot = r * scratchRowB16 + invRowB16 + c * SLOT_B16_PROLOG;
+            uint32_t dst = r * (col / static_cast<uint32_t>(MX_BLOCK_SIZE_MXFP4_PROLOG)) + c * GROUPS_PER_CHUNK_PROLOG;
+            compact.SetValue(dst, scaleTempU16.GetValue(slot));
+            compact.SetValue(dst + 1U, scaleTempU16.GetValue(slot + 1U));
+        }
     }
+    PipeBarrier<PIPE_V>();
+    DataSyncBarrier<MemDsbT::UB>();
 }
 
 } // namespace MlaProlog

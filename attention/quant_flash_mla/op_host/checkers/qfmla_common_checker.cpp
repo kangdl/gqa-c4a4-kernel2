@@ -254,14 +254,14 @@ ge::graphStatus CommonChecker::CheckAxis(const QfmlaTilingInfo& qfmlaInfo)
                 OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName, "q", std::to_string(qfmlaInfo.qTSize).c_str(),
                                                       "Q_T must be >= 0"),
                 return ge::GRAPH_FAILED);
-    // k_cache D 维度校验: mode=1 head_dim_qk=576; mode=2 COMBINE 行字节宽度=400
+    // k_cache D 维度校验: mode=1 head_dim_qk=576; mode=2 COMBINE 行字节宽度=416
     const auto& kCacheShape = qfmlaInfo.opParamInfo.kCache.shape->GetStorageShape();
     if (qfmlaInfo.layoutKv == QfmlaKvLayout::PA_COMBINE_C4) {
         OP_CHECK_IF(qfmlaInfo.kvDtile != QFMLA_COMBINE_C4_DTILE,
                     OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                         opName, K_CACHE_NAME, std::to_string(qfmlaInfo.kvDtile).c_str(),
-                        "When layout_kv is PA_COMBINE_C4, the last axis (row byte width) must be 400 "
-                        "(ckv_fp4 256B + krope_bf16 128B + e8m0 scale 16B)"),
+                        "When layout_kv is PA_COMBINE_C4, the last axis (row byte width) must be 416 "
+                        "(ckv_fp4 256B + krope_bf16 128B + bf16 scale 32B)"),
                     return ge::GRAPH_FAILED);
         return ge::GRAPH_SUCCESS;
     }

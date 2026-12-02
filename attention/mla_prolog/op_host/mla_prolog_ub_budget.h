@@ -59,7 +59,7 @@ struct Params {
     bool krQuant = false;
     bool pertile = false;
     bool int8Pertile = false;
-    bool mxfp4Pertile = false; // C4: kv_cache UINT8 载体，ckv FP4(hckv/2 字节) + E8M0 scale(tileCount 字节)
+    bool mxfp4Pertile = false; // C4: kv_cache UINT8 载体，ckv FP4(hckv/2 字节) + BF16 scale(tileCount*2 字节)
     bool actualSeq = false;
     bool qnQuant = false;
 };
@@ -155,13 +155,13 @@ inline uint64_t CacheScratch(const Params& p, uint64_t v)
     const uint64_t cacheBase = BLOCK_BYTES + 8U * p.dr * v;
     const uint64_t kvRow = p.hckv * p.kvBytes;
     if (p.mxfp4Pertile) {
-        // C4: ckv FP4 payload(hckv/2 B) + E8M0 scale(tileCount B) output span,
-        // BF16 RmsNorm staging(2*hckv) + RmsNorm scratch + MXFP4 VF scratch(maxExp/halfScale).
+        // C4: ckv FP4 payload(hckv/2 B) + compact BF16 scale(tileCount*2 B) output span,
+        // BF16 RmsNorm staging(2*hckv) + RmsNorm scratch + MXFP4 VF scratch(inv 槽+scale 槽 tileCount*32 B).
         const uint64_t fp4Row = p.hckv / 2U;
         const uint64_t tileCount = p.tileSize != 0U ? p.hckv / p.tileSize : 0U;
-        const uint64_t outputSpan = AlignBytes(fp4Row + 64U + tileCount);
+        const uint64_t outputSpan = AlignBytes(fp4Row + tileCount * 2U);
         const uint64_t ckvScratch =
-            cacheBase + outputSpan + 2U * p.hckv + RmsScratch(p.hckv, k2) + 2U * AlignBytes(tileCount * 2U);
+            cacheBase + outputSpan + 2U * p.hckv + RmsScratch(p.hckv, k2) + AlignBytes(tileCount * 48U);
         const uint64_t krScratch =
             cacheBase + 3U * kvRow + p.dr * p.krBytes + 4U * p.dr + std::max(4U * k2 * p.dr, 12U * p.dr);
         const uint64_t gatherScratch = cacheBase + 4U * v * p.dr;

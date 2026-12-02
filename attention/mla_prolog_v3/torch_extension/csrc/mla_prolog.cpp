@@ -39,8 +39,8 @@ constexpr int64_t BLOCK_SIZE_MIN = 16;
 constexpr int64_t BLOCK_SIZE_MAX = 1024;
 constexpr int64_t DTILE_NON_PTPG = 512;
 constexpr int64_t DTILE_PTPG = 656;
-// C4(MXFP4) COMBINE 行宽：ckv 256B + krope 128B + e8m0 16B = 400B（UINT8 载体）
-constexpr int64_t DTILE_C4 = 400;
+// C4(MXFP4) COMBINE 行宽：ckv 256B + krope 128B + BF16 scale 32B = 416B（UINT8 载体）
+constexpr int64_t DTILE_C4 = 416;
 // N（Head-Num 多头数）支持 [1, 128] 之间的任意整型值
 constexpr int64_t HEAD_NUM_MIN = 1;
 constexpr int64_t HEAD_NUM_MAX = 128;
@@ -119,7 +119,7 @@ constexpr int64_t HCQ_SUPPORTED_SIZE = sizeof(HCQ_SUPPORTED) / sizeof(HCQ_SUPPOR
 constexpr int64_t D_SUPPORTED_SIZE = sizeof(D_SUPPORTED) / sizeof(D_SUPPORTED[0]);
 
 // 校验 kv_cache 最后一维（Dtile）：pertoken-pergroup 场景（kv_cache_quant_mode=3）为 656，
-// C4 COMBINE 场景（kv_cache_quant_mode=4）为 400，其余为 512。
+// C4 COMBINE 场景（kv_cache_quant_mode=4）为 416，其余为 512。
 void _CheckDtile(const at::Tensor& kv_cache, int64_t kv_cache_quant_mode)
 {
     const int64_t dtile = kv_cache.size(kv_cache.dim() - 1);

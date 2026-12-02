@@ -1581,9 +1581,9 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndScatterCkv(LocalTen
         ckvOutSize = vectorRow_ * (baseParams_->headSizeCkv * sizeof(kvCacheType) + ckvTileNum * sizeof(float));
         ckvOutSize = Align(ckvOutSize, static_cast<uint32_t>(BYTE_BLOCK));
     }
-    if constexpr (isMxfp4) { // C4: ckv FP4 码字(Hckv/2 字节) + E8M0 scale(Hckv/tileSize 字节)，预留 64B 对齐余量
+    if constexpr (isMxfp4) { // C4: ckv FP4(Hckv/2) + compact BF16 scale 32B（scale 槽在 scratch 区）
         uint32_t ckvTileNum = baseParams_->headSizeCkv / baseParams_->tileSize;
-        ckvOutSize = vectorRow_ * (baseParams_->headSizeCkv / 2U + 64U + ckvTileNum);
+        ckvOutSize = vectorRow_ * (baseParams_->headSizeCkv / 2U + ckvTileNum * 2U);
         ckvOutSize = Align(ckvOutSize, static_cast<uint32_t>(BYTE_BLOCK));
     }
     LocalTensor<uint8_t> ckvNormTmpUb = shareTmpUb[ckvOutSize].template ReinterpretCast<uint8_t>();
@@ -1682,7 +1682,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndQuantizeCkvMxfp4(
     RmsNormParam ckvNormParams, CkvkrParams rmsNormAndScatterCkvParams)
 {
     // C4(MXFP4): RmsNormCkv 输出 BF16（row = vectorRow_ = 1, col = headSizeCkv），
-    // 再沿 head_dim 每 32 通道动态量化为 E2M1 码字 + E8M0 scale（逐位同 indexer_quant_cache 语义）
+    // 再沿 head_dim 每 32 通道动态量化为 E2M1 码字 + BF16 scale（满量程 amax/6，对齐 kv_compress_epilog mode2）
     LocalTensor<bfloat16_t> ckvBf16Local = ckvNormTmpUb.ReinterpretCast<bfloat16_t>();
     LocalTensor<uint8_t> normSharedBuf =
         ckvBf16Local[vectorRow_ * baseParams_->headSizeCkv].template ReinterpretCast<uint8_t>();
@@ -1692,8 +1692,8 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::RmsNormAndQuantizeCkvMxfp4(
 
     DataSyncBarrier<MemDsbT::UB>();
 
-    // UB 行内布局：[ckv_fp4 Hckv/2 字节 | (64B 对齐余量) | e8m0 scale Hckv/tileSize 字节]；
-    // RmsNorm 临时区复用为量化 scratch；scale 写入地址按 64B 对齐（DIST_PACK_B16 要求）
+    // UB 行内布局：[ckv_fp4 Hckv/2 字节 | scaleTemp 每 chunk 32B 槽（前 4B 为 2 个 BF16 scale）]；
+    // RmsNorm 临时区复用为 inv 广播 scratch；scatter 按 4B 小块把 scaleTemp 搬到 GM scale 段
     uint32_t ckvBytes = baseParams_->headSizeCkv / 2U;
     uint32_t scaleOff = Mxfp4PrologScaleOffset(reinterpret_cast<uint64_t>(ckvOutLocal.GetPhyAddr()), ckvBytes);
     LocalTensor<uint8_t> scaleLocal = ckvOutLocal[scaleOff].template ReinterpretCast<uint8_t>();
@@ -1707,7 +1707,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::ScatterCkv(LocalTensor<kvCach
                                                               CkvkrParams rmsNormAndScatterCkvParams)
 {
     if constexpr (isMxfp4) {
-        // C4 COMBINE 行布局（PA_BSND）：[ckv_fp4 256B | krope_bf16 128B | e8m0 scale 16B]，行宽 dtileSize=400 字节
+        // C4 COMBINE 行布局（PA_BSND）：[ckv_fp4 256B | krope_bf16 128B | BF16 scale 32B]，行宽 dtileSize=416 字节
         int64_t paTokenIdx;
         if constexpr (MLAPT::cacheMode == CACHE_MODE::ND) {
             paTokenIdx = rmsNormAndScatterCkvParams.tokenIndex;
@@ -1720,7 +1720,9 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::ScatterCkv(LocalTensor<kvCach
             ScatterCacheParams{baseParams_->blockSize, paTokenIdx, vectorRow_, ckvBytes, baseParams_->dtileSize,
                                static_cast<int64_t>(baseParams_->kvCacheStride0)});
         if (baseParams_->quantScaleRepoMode == 1U) {
+            // compact BF16 scale 32B 位于 scaleTemp 之后（行内），单次 32B scatter 到 GM scale 段
             int64_t tileNum = baseParams_->headSizeCkv / baseParams_->tileSize;
+            int64_t scaleBytes = tileNum * static_cast<int64_t>(sizeof(uint16_t));
             uint32_t scaleOff =
                 Mxfp4PrologScaleOffset(reinterpret_cast<uint64_t>(outputLocal.GetPhyAddr()),
                                        static_cast<uint32_t>(ckvBytes));
@@ -1731,7 +1733,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::ScatterCkv(LocalTensor<kvCach
             }
             ScatterCacheUnAligned<uint8_t, false>(
                 kvCacheGm_[scaleOffset], scaleTensor,
-                ScatterCacheParams{baseParams_->blockSize, paTokenIdx, vectorRow_, tileNum, baseParams_->dtileSize,
+                ScatterCacheParams{baseParams_->blockSize, paTokenIdx, vectorRow_, scaleBytes, baseParams_->dtileSize,
                                    static_cast<int64_t>(baseParams_->kvCacheStride0)});
         }
         return;

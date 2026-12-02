@@ -378,14 +378,15 @@ ge::graphStatus MlaPrologTilingCheck::CheckDSize() const
 ge::graphStatus MlaPrologTilingCheck::CheckDtileSize() const
 {
     if (std::strncmp(context_.opType, V3_OP_NAME, OP_NAME_LEN) == 0) {
-        // C4(MXFP4): Dtile = ckv FP4 字节(Hckv/2) + krope BF16 字节(Dr*2) + E8M0 scale 字节(Hckv/tileSize*1)
+        // C4(MXFP4): Dtile = ckv FP4 字节(Hckv/2) + krope BF16 字节(Dr*2) + BF16 scale 字节(Hckv/tileSize*2)
         if (*(context_.kvQuantMode) == static_cast<int>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
             uint32_t mxfp4DtileSize = baseShapeInfo_.hckvSize / 2U;
             if (*(context_.ckvkrRepoMode) == static_cast<int>(CKVKR_REPO_MODE::COMBINE)) {
                 mxfp4DtileSize += baseShapeInfo_.drSize * DTYPE_TO_SIZE.at(ge::DT_BF16);
             }
             if (*(context_.quantScaleRepoMode) == static_cast<int>(QUANT_SCALE_REPO_MODE::COMBINE)) {
-                mxfp4DtileSize += baseShapeInfo_.hckvSize / static_cast<uint32_t>(*(context_.tileSize));
+                mxfp4DtileSize += baseShapeInfo_.hckvSize / static_cast<uint32_t>(*(context_.tileSize)) *
+                                  DTYPE_TO_SIZE.at(ge::DT_BF16);
             }
             OP_CHECK_IF(baseShapeInfo_.dtileSize != mxfp4DtileSize,
                         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
@@ -1250,7 +1251,7 @@ bool MlaPrologTilingCheck::CheckCacheIndex() const
 
 bool MlaPrologTilingCheck::CheckKvCache() const
 {
-    // C4(MXFP4): kv=4 时 kv_cache 为 UINT8 字节载体（COMBINE 400B 行），独立分支校验
+    // C4(MXFP4): kv=4 时 kv_cache 为 UINT8 字节载体（COMBINE 416B 行），独立分支校验
     if (context_.kvQuantMode != nullptr &&
         *context_.kvQuantMode == static_cast<int64_t>(KV_QUANT_MODE::PER_BLOCK_MXFP4)) {
         return IsSingleParamValid(context_.kvCache, KV_CACHE_NAME, {ge::DT_UINT8},
